@@ -217,7 +217,8 @@ pub(crate) fn copy_owner(
     // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
     let owner_is_ours = metadata.uid() == unsafe { libc::geteuid() };
     if !refusals.owner(&error) {
-        let refused = if owner_is_ours {
+        // the group alone is what was refused only where the owner was already this account's
+        let refused = if owner_is_ours && error.raw_os_error() == Some(libc::EPERM) {
             "copying the group of"
         } else {
             "copying the owner of"

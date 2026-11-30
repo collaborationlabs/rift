@@ -253,17 +253,21 @@ fn run() -> Result<()> {
             )?;
             let destination = created.path;
             let report = created.report;
-            if report.owners_not_kept > 0 {
-                eprintln!(
-                    "{} copied entries are owned by you: the system would not give them their source's owner",
-                    report.owners_not_kept
-                );
+            match report.owners_not_kept {
+                0 => {}
+                1 => eprintln!(
+                    "1 copied entry is yours: the system would not give it its source's owner or group"
+                ),
+                count => eprintln!(
+                    "{count} copied entries are yours: the system would not give them their source's owner or group"
+                ),
             }
-            if report.attributes_not_kept > 0 {
-                eprintln!(
-                    "{} extended attributes were left off: the system keeps them to itself",
-                    report.attributes_not_kept
-                );
+            match report.attributes_not_kept {
+                0 => {}
+                1 => eprintln!("1 extended attribute was left off: the system keeps it to itself"),
+                count => eprintln!(
+                    "{count} extended attributes were left off: the system keeps them to itself"
+                ),
             }
             if cli.shell_cwd {
                 eprintln!("created {}", destination.display());

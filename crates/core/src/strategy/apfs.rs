@@ -16,7 +16,9 @@ impl Strategy for ApfsStrategy {
     ) -> Result<CopyReport> {
         match mode {
             // the whole tree in one clone: what it cannot give the copy, it leaves as the caller's
-            CopyMode::All => clone_path_apfs(from, to).map(|()| CopyReport::default()),
+            CopyMode::All => {
+                clone_path_apfs(from, to, Cloned::Workspace).map(|()| CopyReport::default())
+            }
             CopyMode::Filtered => {
                 let mut refusals = Refusals::note();
                 clone_filtered_directory_apfs(from, to, filter, &mut refusals)?;
@@ -63,7 +65,7 @@ fn clone_filtered_directory_apfs(
                 fs::hard_link(existing, &destination).map_err(at("linking the copy of", source))?;
                 continue;
             }
-            clone_path_apfs(source, &destination)?;
+            clone_path_apfs(source, &destination, Cloned::Entry)?;
             if metadata.nlink() > 1 {
                 hard_links.insert(key, destination.clone());
             }
@@ -84,7 +86,15 @@ fn clone_filtered_directory_apfs(
     Ok(())
 }
 
-fn clone_path_apfs(from: &Path, to: &Path) -> Result<()> {
+// What one `clonefile` copies: one entry, or the whole workspace, whose failure can be the
+// source's or the destination's.
+#[derive(Clone, Copy)]
+enum Cloned {
+    Entry,
+    Workspace,
+}
+
+fn clone_path_apfs(from: &Path, to: &Path, cloned: Cloned) -> Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -107,7 +117,10 @@ fn clone_path_apfs(from: &Path, to: &Path) -> Result<()> {
             from.display()
         )));
     }
-    Err(at("cloning", from)(error))
+    Err(match cloned {
+        Cloned::Entry => at("cloning", from)(error),
+        Cloned::Workspace => at("cloning the workspace into", to)(error),
+    })
 }
 
 // macOS refuses `setxattr` on an entry without write permission, and most
@@ -584,7 +597,12 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         let to = c_path(&folder).unwrap();
 
-        let refused = set_xattr_apfs(&to, c"com.apple.rootless", b"").unwrap_err();
+        let Err(refused) = set_xattr_apfs(&to, c"com.apple.rootless", b"") else {
+            eprintln!(
+                "skipped: this Mac lets the attribute be set (System Integrity Protection off)"
+            );
+            return;
+        };
 
         let mut rift = Refusals::note();
         assert!(rift.attribute(&refused), "{refused}");
