@@ -51,7 +51,7 @@ fn same_filesystem_parent<'a>(from: &Path, to: &'a Path) -> Result<&'a Path> {
 }
 
 pub(super) fn clone_directory_linux(from: &Path, to: &Path, refusals: &mut Refusals) -> Result<()> {
-    fs::create_dir(to).map_err(at("making the folder for", from))?;
+    fs::create_dir(to).map_err(at("making the folder", to))?;
     import_directory_linux(from, to, &mut |_| {}, refusals)?;
     copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory, refusals)
 }
@@ -62,7 +62,7 @@ pub(super) fn clone_directory_linux_filtered(
     filter: &CopyFilter,
     refusals: &mut Refusals,
 ) -> Result<()> {
-    fs::create_dir(to).map_err(at("making the folder for", from))?;
+    fs::create_dir(to).map_err(at("making the folder", to))?;
     import_directory_linux_filtered(from, to, &mut |_| {}, filter, refusals)?;
     copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory, refusals)
 }
@@ -119,23 +119,21 @@ fn import_directory_linux_with_filter(
             directories.push((source.to_path_buf(), destination));
         } else if file_type.is_file() {
             let key = (metadata.dev(), metadata.ino());
-            if metadata.nlink() > 1 {
-                if let Some(existing) = hard_links.get(&key) {
-                    fs::hard_link(existing, &destination)
-                        .map_err(at("linking the copy of", source))?;
-                } else {
-                    reflink_file_linux(source, &destination)?;
-                    hard_links.insert(key, destination.clone());
-                }
+            // A further link shares the inode whose metadata the first one already copied.
+            if let Some(existing) = hard_links.get(&key) {
+                fs::hard_link(existing, &destination).map_err(at("linking the copy of", source))?;
             } else {
                 reflink_file_linux(source, &destination)?;
+                if metadata.nlink() > 1 {
+                    hard_links.insert(key, destination.clone());
+                }
+                copy_metadata_linux(
+                    source,
+                    &destination,
+                    MetadataTarget::FileOrDirectory,
+                    refusals,
+                )?;
             }
-            copy_metadata_linux(
-                source,
-                &destination,
-                MetadataTarget::FileOrDirectory,
-                refusals,
-            )?;
         } else if file_type.is_symlink() {
             let target = fs::read_link(source).map_err(at("reading the link", source))?;
             std::os::unix::fs::symlink(target, &destination)
@@ -162,8 +160,12 @@ pub(super) fn reflink_file_linux(from: &Path, to: &Path) -> Result<()> {
     use std::os::fd::AsRawFd;
 
     const FICLONE: libc::c_ulong = 0x4004_9409;
-    let source = File::open(from)?;
-    let destination = OpenOptions::new().write(true).create_new(true).open(to)?;
+    let source = File::open(from).map_err(at("reading", from))?;
+    let destination = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)
+        .map_err(at("making the copy of", from))?;
     // SAFETY: both file descriptors come from live `File` values, and FICLONE
     // only reads the source fd while mutating the destination file.
     if unsafe { libc::ioctl(destination.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0 {
@@ -212,11 +214,12 @@ pub(super) fn copy_metadata_linux(
     let metadata = fs::symlink_metadata(from).map_err(at("reading", from))?;
     let destination = c_path(to)?;
     copy_owner(&destination, &metadata, from, refusals)?;
+    // the attributes go on before the mode: setting a `user.*` one needs write permission
+    copy_xattrs_linux(from, to, refusals)?;
     if matches!(target, MetadataTarget::FileOrDirectory) {
         fs::set_permissions(to, fs::Permissions::from_mode(metadata.mode()))
             .map_err(at("copying the mode of", from))?;
     }
-    copy_xattrs_linux(from, to, refusals)?;
     let times = [
         libc::timespec {
             tv_sec: metadata.atime(),

@@ -196,9 +196,10 @@ impl Refusals {
     }
 }
 
-/// Gives a copy (`to`) its source's owner and group. Where the system refuses the owner (another
-/// account's entry) and `refusals` notes it, the copy stays the copying account's own and keeps
-/// the source's group where the account may give it, as `cp -p` does.
+/// Gives a copy (`to`) its source's owner and group. Where the system refuses them (an entry
+/// another account owns, or a group this account is not in) and `refusals` notes it, the copy
+/// stays the copying account's own and keeps the source's group where the account may give it,
+/// as `cp -p` does.
 #[cfg(unix)]
 pub(crate) fn copy_owner(
     to: &std::ffi::CStr,
@@ -213,8 +214,19 @@ pub(crate) fn copy_owner(
         return Ok(());
     }
     let error = std::io::Error::last_os_error();
+    // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+    let owner_is_ours = metadata.uid() == unsafe { libc::geteuid() };
     if !refusals.owner(&error) {
-        return Err(at("copying the owner of", from)(error));
+        let refused = if owner_is_ours {
+            "copying the group of"
+        } else {
+            "copying the owner of"
+        };
+        return Err(at(refused, from)(error));
+    }
+    // the owner was the one refused: the group still goes on where this account may give it
+    if owner_is_ours {
+        return Ok(());
     }
     // SAFETY: as above; an owner of `uid_t::MAX` (-1) leaves the owner as it is.
     if unsafe { libc::lchown(to.as_ptr(), libc::uid_t::MAX, metadata.gid()) } != 0 {

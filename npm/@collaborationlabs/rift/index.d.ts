@@ -16,14 +16,12 @@ export interface CreateOptions extends Options {
   include?: string[]
   git?: boolean
   defaultExcludes?: boolean
-  /** Answer with what the copy could not carry over, beside the path. */
-  report?: boolean
 }
 
 /** A rift `create` made, and what its copy could not carry over from the source. */
 export interface Created {
   path: string
-  /** Entries whose copy is owned by the account that made it: the system refused their own owner. */
+  /** Entries whose copy has the copying account's owner or group: the system refused their own. */
   ownersNotKept: number
   /** Extended attributes left off a copy: the system refused them (macOS's `com.apple.rootless`). */
   attributesNotKept: number
@@ -71,8 +69,10 @@ export class RiftError extends Error {
 }
 
 export function init(options?: AtOptions): null
+/** `report`: answer with what the copy could not carry over, beside the path. */
 export function create(options: CreateOptions & { report: true }): Created
-export function create(options?: CreateOptions): string
+export function create(options?: CreateOptions & { report?: false }): string
+export function create(options: CreateOptions & { report: boolean }): string | Created
 export function remove(options?: RemoveOptions & { all: true }): string[]
 export function remove(options?: RemoveOptions): void
 export function list(options?: OfOptions): string[]

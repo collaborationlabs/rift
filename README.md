@@ -174,6 +174,7 @@ With Node's permission model, also pass `--allow-ffi`.
 init(options?: { at?: string; database?: string }): null
 create(options?: { from?: string; name?: string; into?: string; copyAll?: boolean; hooks?: boolean; exclude?: string[]; include?: string[]; git?: boolean; defaultExcludes?: boolean; report?: false; database?: string }): string
 create(options: { from?: string; name?: string; into?: string; copyAll?: boolean; hooks?: boolean; exclude?: string[]; include?: string[]; git?: boolean; defaultExcludes?: boolean; report: true; database?: string }): { path: string; ownersNotKept: number; attributesNotKept: number }
+create(options: { from?: string; name?: string; into?: string; copyAll?: boolean; hooks?: boolean; exclude?: string[]; include?: string[]; git?: boolean; defaultExcludes?: boolean; report: boolean; database?: string }): string | { path: string; ownersNotKept: number; attributesNotKept: number }
 remove(options?: { at?: string; all?: false; hooks?: boolean; database?: string }): void
 remove(options: { at?: string; all: true; hooks?: boolean; database?: string }): string[]
 list(options?: { of?: string; database?: string }): string[]
@@ -183,11 +184,11 @@ gc(options?: { database?: string }): string[]
 
 The JavaScript `init` function initializes exactly `at`; Git-root selection and `--here` are CLI behavior.
 
-Operation failures throw `RiftError` with a `code` and, when relevant, `path`. A failed file operation on one entry has the code `io`, the entry as `path`, and a message that names what it was doing: `copying the owner of /code/app/.viminfo: Operation not permitted (os error 1)`.
+Operation failures throw `RiftError` with a `code` and, when relevant, `path`. A failed file operation on one entry has the code `io`, the entry as `path`, and a message that names what it was doing: `cloning /code/app/secret.key: Permission denied (os error 13)`.
 
 ### Owners and protected attributes
 
-A created workspace keeps each entry's owner, group, mode, times and extended attributes. Two of these the system can refuse to the account making the copy: an owner other than that account (a file another account owns, often one a `sudo` command left), and an extended attribute the system keeps to itself (macOS's `com.apple.rootless`, Linux's `trusted.*`). Where it refuses one, the copy keeps the account as its owner (and the source's group, where the account is in it), or goes without the attribute, as `cp -p` does. `rift create` says how many entries this happened to, and `create` with `report: true` answers with the counts (`ownersNotKept`, `attributesNotKept`). Any other failure still fails the copy.
+A created workspace keeps each entry's owner, group, mode, times and extended attributes. Two of these the system can refuse to the account making the copy: an owner or group other than that account's (a file another account owns, often one a `sudo` command left, or a group the account is not in), and an extended attribute the system keeps to itself (macOS's `com.apple.rootless`, Linux's `trusted.*`). Where it refuses one, the copy keeps the account as its owner (and the source's group, where the account is in it), or goes without the attribute, as `cp -p` does. `rift create` says how many entries this happened to, and `create` with `report: true` answers with the counts (`ownersNotKept`, `attributesNotKept`). Any other failure still fails the copy. A copy of the whole tree in one call (`copyAll` on APFS, and on btrfs) is made by the system as it may, and counts nothing: on APFS it makes the account the owner of every entry it may not give its own.
 
 `rift init`'s conversion of a btrfs directory replaces the directory with its copy, so it keeps every owner and attribute or fails.
 

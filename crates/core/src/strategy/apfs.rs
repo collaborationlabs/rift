@@ -37,7 +37,7 @@ fn clone_filtered_directory_apfs(
 
     let mut hard_links = HashMap::new();
     let mut directories = Vec::new();
-    fs::create_dir(to).map_err(at("making the folder for", from))?;
+    fs::create_dir(to).map_err(at("making the folder", to))?;
     for entry in WalkDir::new(from)
         .min_depth(1)
         .follow_links(false)
@@ -98,11 +98,16 @@ fn clone_path_apfs(from: &Path, to: &Path) -> Result<()> {
     if result == 0 {
         return Ok(());
     }
-    Err(Error::CowUnavailable(format!(
-        "failed to clone {}: {}",
-        from.display(),
-        std::io::Error::last_os_error()
-    )))
+    let error = std::io::Error::last_os_error();
+    // The filesystem cannot clone (not APFS, or across volumes); any other failure is this
+    // entry's (one this account may not read).
+    if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV)) {
+        return Err(Error::CowUnavailable(format!(
+            "failed to clone {}: {error}",
+            from.display()
+        )));
+    }
+    Err(at("cloning", from)(error))
 }
 
 // macOS refuses `setxattr` on an entry without write permission, and most
@@ -443,6 +448,10 @@ mod tests {
     fn foreign_file_in(dir: &Path) -> Option<PathBuf> {
         // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
         let me = unsafe { libc::geteuid() };
+        // root may give any owner: nothing is refused it
+        if me == 0 {
+            return None;
+        }
         let linked = dir.join("foreign");
         ["/Library/Preferences", "/private/var/db"]
             .iter()
@@ -533,6 +542,37 @@ mod tests {
             error
                 .to_string()
                 .starts_with(&format!("copying the owner of {}: ", foreign.display())),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_file_this_account_may_not_read_fails_the_copy_naming_it_not_as_a_filesystem_without_clones()
+     {
+        // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root may read any file");
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let secret = source.join("secret.key");
+        fs::write(&secret, "key").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let error = ApfsStrategy
+            .copy_directory(
+                &source,
+                &temp.path().join("destination"),
+                CopyMode::Filtered,
+                &CopyFilter::default(),
+            )
+            .unwrap_err();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(
+            matches!(&error, Error::Fs { operation: "cloning", path, .. } if *path == secret),
             "{error}"
         );
     }

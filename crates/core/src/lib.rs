@@ -85,11 +85,12 @@ pub enum Error {
 
 /// What a copy could not carry over from its source because the system refused it to the
 /// account making the copy. Each such entry is still copied, with that one part left as the
-/// system made it.
+/// system made it. A copy of the whole tree in one call (`CopyMode::All` on APFS, a btrfs
+/// snapshot) is made by the system as it may, and counts none.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CopyReport {
-    /// Entries whose copy is owned by the account that made it: the system refused to give the
-    /// copy its source's owner (a file another account owns).
+    /// Entries whose copy has the copying account's owner or group in place of its source's: the
+    /// system refused them (a file another account owns, a group this account is not in).
     pub owners_not_kept: usize,
     /// Extended attributes left off a copy: the system refused them to this account (macOS's
     /// `com.apple.rootless`).
