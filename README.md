@@ -172,7 +172,8 @@ With Node's permission model, also pass `--allow-ffi`.
 
 ```ts
 init(options?: { at?: string; database?: string }): null
-create(options?: { from?: string; name?: string; into?: string; copyAll?: boolean; hooks?: boolean; exclude?: string[]; include?: string[]; git?: boolean; defaultExcludes?: boolean; database?: string }): string
+create(options?: { from?: string; name?: string; into?: string; copyAll?: boolean; hooks?: boolean; exclude?: string[]; include?: string[]; git?: boolean; defaultExcludes?: boolean; report?: false; database?: string }): string
+create(options: { from?: string; name?: string; into?: string; copyAll?: boolean; hooks?: boolean; exclude?: string[]; include?: string[]; git?: boolean; defaultExcludes?: boolean; report: true; database?: string }): { path: string; ownersNotKept: number; attributesNotKept: number }
 remove(options?: { at?: string; all?: false; hooks?: boolean; database?: string }): void
 remove(options: { at?: string; all: true; hooks?: boolean; database?: string }): string[]
 list(options?: { of?: string; database?: string }): string[]
@@ -182,7 +183,13 @@ gc(options?: { database?: string }): string[]
 
 The JavaScript `init` function initializes exactly `at`; Git-root selection and `--here` are CLI behavior.
 
-Operation failures throw `RiftError` with a `code` and, when relevant, `path`.
+Operation failures throw `RiftError` with a `code` and, when relevant, `path`. A failed file operation on one entry has the code `io`, the entry as `path`, and a message that names what it was doing: `copying the owner of /code/app/.viminfo: Operation not permitted (os error 1)`.
+
+### Owners and protected attributes
+
+A created workspace keeps each entry's owner, group, mode, times and extended attributes. Two of these the system can refuse to the account making the copy: an owner other than that account (a file another account owns, often one a `sudo` command left), and an extended attribute the system keeps to itself (macOS's `com.apple.rootless`, Linux's `trusted.*`). Where it refuses one, the copy keeps the account as its owner (and the source's group, where the account is in it), or goes without the attribute, as `cp -p` does. `rift create` says how many entries this happened to, and `create` with `report: true` answers with the counts (`ownersNotKept`, `attributesNotKept`). Any other failure still fails the copy.
+
+`rift init`'s conversion of a btrfs directory replaces the directory with its copy, so it keeps every owner and attribute or fails.
 
 ## Development
 

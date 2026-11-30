@@ -1,5 +1,5 @@
-use super::{Strategy, StrategyInit};
-use crate::{CopyMode, Error, InitProgress, Result, filter::CopyFilter};
+use super::{Refusals, Strategy, StrategyInit, at, copy_owner};
+use crate::{CopyMode, CopyReport, Error, InitProgress, Result, filter::CopyFilter};
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -13,13 +13,15 @@ impl Strategy for LinuxReflinkStrategy {
         to: &Path,
         mode: CopyMode,
         filter: &CopyFilter,
-    ) -> Result<()> {
+    ) -> Result<CopyReport> {
         let destination_parent = same_filesystem_parent(from, to)?;
         verify_reflinks_linux(destination_parent)?;
+        let mut refusals = Refusals::note();
         match mode {
-            CopyMode::All => clone_directory_linux(from, to),
-            CopyMode::Filtered => clone_directory_linux_filtered(from, to, filter),
-        }
+            CopyMode::All => clone_directory_linux(from, to, &mut refusals),
+            CopyMode::Filtered => clone_directory_linux_filtered(from, to, filter, &mut refusals),
+        }?;
+        Ok(refusals.report)
     }
 
     fn initialize_directory(
@@ -48,28 +50,30 @@ fn same_filesystem_parent<'a>(from: &Path, to: &'a Path) -> Result<&'a Path> {
     }
 }
 
-pub(super) fn clone_directory_linux(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir(to)?;
-    import_directory_linux(from, to, &mut |_| {})?;
-    copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory)
+pub(super) fn clone_directory_linux(from: &Path, to: &Path, refusals: &mut Refusals) -> Result<()> {
+    fs::create_dir(to).map_err(at("making the folder for", from))?;
+    import_directory_linux(from, to, &mut |_| {}, refusals)?;
+    copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory, refusals)
 }
 
 pub(super) fn clone_directory_linux_filtered(
     from: &Path,
     to: &Path,
     filter: &CopyFilter,
+    refusals: &mut Refusals,
 ) -> Result<()> {
-    fs::create_dir(to)?;
-    import_directory_linux_filtered(from, to, &mut |_| {}, filter)?;
-    copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory)
+    fs::create_dir(to).map_err(at("making the folder for", from))?;
+    import_directory_linux_filtered(from, to, &mut |_| {}, filter, refusals)?;
+    copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory, refusals)
 }
 
 pub(super) fn import_directory_linux(
     from: &Path,
     to: &Path,
     progress: &mut dyn FnMut(InitProgress),
+    refusals: &mut Refusals,
 ) -> Result<()> {
-    import_directory_linux_with_filter(from, to, progress, None)
+    import_directory_linux_with_filter(from, to, progress, None, refusals)
 }
 
 pub(super) fn import_directory_linux_filtered(
@@ -77,8 +81,9 @@ pub(super) fn import_directory_linux_filtered(
     to: &Path,
     progress: &mut dyn FnMut(InitProgress),
     filter: &CopyFilter,
+    refusals: &mut Refusals,
 ) -> Result<()> {
-    import_directory_linux_with_filter(from, to, progress, Some(filter))
+    import_directory_linux_with_filter(from, to, progress, Some(filter), refusals)
 }
 
 fn import_directory_linux_with_filter(
@@ -86,6 +91,7 @@ fn import_directory_linux_with_filter(
     to: &Path,
     progress: &mut dyn FnMut(InitProgress),
     filter: Option<&CopyFilter>,
+    refusals: &mut Refusals,
 ) -> Result<()> {
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
@@ -106,16 +112,17 @@ fn import_directory_linux_with_filter(
                 .strip_prefix(from)
                 .map_err(|error| Error::Path(error.to_string()))?,
         );
-        let metadata = fs::symlink_metadata(source)?;
+        let metadata = fs::symlink_metadata(source).map_err(at("reading", source))?;
         let file_type = metadata.file_type();
         if file_type.is_dir() {
-            fs::create_dir(&destination)?;
+            fs::create_dir(&destination).map_err(at("making the folder for", source))?;
             directories.push((source.to_path_buf(), destination));
         } else if file_type.is_file() {
             let key = (metadata.dev(), metadata.ino());
             if metadata.nlink() > 1 {
                 if let Some(existing) = hard_links.get(&key) {
-                    fs::hard_link(existing, &destination)?;
+                    fs::hard_link(existing, &destination)
+                        .map_err(at("linking the copy of", source))?;
                 } else {
                     reflink_file_linux(source, &destination)?;
                     hard_links.insert(key, destination.clone());
@@ -123,17 +130,29 @@ fn import_directory_linux_with_filter(
             } else {
                 reflink_file_linux(source, &destination)?;
             }
-            copy_metadata_linux(source, &destination, MetadataTarget::FileOrDirectory)?;
+            copy_metadata_linux(
+                source,
+                &destination,
+                MetadataTarget::FileOrDirectory,
+                refusals,
+            )?;
         } else if file_type.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(source)?, &destination)?;
-            copy_metadata_linux(source, &destination, MetadataTarget::Symlink)?;
+            let target = fs::read_link(source).map_err(at("reading the link", source))?;
+            std::os::unix::fs::symlink(target, &destination)
+                .map_err(at("copying the link", source))?;
+            copy_metadata_linux(source, &destination, MetadataTarget::Symlink, refusals)?;
         } else {
             return Err(Error::UnsupportedEntry(source.to_path_buf()));
         }
         progress(InitProgress::ImportedEntries { entries });
     }
     for (source, destination) in directories.into_iter().rev() {
-        copy_metadata_linux(&source, &destination, MetadataTarget::FileOrDirectory)?;
+        copy_metadata_linux(
+            &source,
+            &destination,
+            MetadataTarget::FileOrDirectory,
+            refusals,
+        )?;
     }
     Ok(())
 }
@@ -182,20 +201,22 @@ pub(super) enum MetadataTarget {
     Symlink,
 }
 
-pub(super) fn copy_metadata_linux(from: &Path, to: &Path, target: MetadataTarget) -> Result<()> {
+pub(super) fn copy_metadata_linux(
+    from: &Path,
+    to: &Path,
+    target: MetadataTarget,
+    refusals: &mut Refusals,
+) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let metadata = fs::symlink_metadata(from)?;
+    let metadata = fs::symlink_metadata(from).map_err(at("reading", from))?;
     let destination = c_path(to)?;
-    // SAFETY: `destination` is a valid null-terminated path, and uid/gid come
-    // from filesystem metadata for `from`.
-    if unsafe { libc::lchown(destination.as_ptr(), metadata.uid(), metadata.gid()) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    copy_owner(&destination, &metadata, from, refusals)?;
     if matches!(target, MetadataTarget::FileOrDirectory) {
-        fs::set_permissions(to, fs::Permissions::from_mode(metadata.mode()))?;
+        fs::set_permissions(to, fs::Permissions::from_mode(metadata.mode()))
+            .map_err(at("copying the mode of", from))?;
     }
-    copy_xattrs_linux(from, to)?;
+    copy_xattrs_linux(from, to, refusals)?;
     let times = [
         libc::timespec {
             tv_sec: metadata.atime(),
@@ -217,19 +238,22 @@ pub(super) fn copy_metadata_linux(from: &Path, to: &Path, target: MetadataTarget
         )
     } != 0
     {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(at("copying the times of", from)(
+            std::io::Error::last_os_error(),
+        ));
     }
     Ok(())
 }
 
-fn copy_xattrs_linux(from: &Path, to: &Path) -> Result<()> {
-    let from = c_path(from)?;
+fn copy_xattrs_linux(from_path: &Path, to: &Path, refusals: &mut Refusals) -> Result<()> {
+    let failed = at("copying the extended attributes of", from_path);
+    let from = c_path(from_path)?;
     let to = c_path(to)?;
     // SAFETY: `from` is a valid C path. A null buffer with size 0 asks the
     // kernel for the required list size.
     let size = unsafe { libc::llistxattr(from.as_ptr(), std::ptr::null_mut(), 0) };
     if size < 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(failed(std::io::Error::last_os_error()));
     }
     let mut names = vec![0_u8; size as usize];
     // SAFETY: `names` was allocated with the size reported by the previous
@@ -237,7 +261,7 @@ fn copy_xattrs_linux(from: &Path, to: &Path) -> Result<()> {
     if size > 0
         && unsafe { libc::llistxattr(from.as_ptr(), names.as_mut_ptr().cast(), names.len()) } < 0
     {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(failed(std::io::Error::last_os_error()));
     }
     for name in names
         .split(|byte| *byte == 0)
@@ -250,7 +274,7 @@ fn copy_xattrs_linux(from: &Path, to: &Path) -> Result<()> {
         let size =
             unsafe { libc::lgetxattr(from.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
         if size < 0 {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(failed(std::io::Error::last_os_error()));
         }
         let mut value = vec![0_u8; size as usize];
         // SAFETY: `value` was allocated with the exact size reported by
@@ -265,7 +289,7 @@ fn copy_xattrs_linux(from: &Path, to: &Path) -> Result<()> {
                 )
             } < 0
         {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(failed(std::io::Error::last_os_error()));
         }
         // SAFETY: `to` and `name` are valid C strings, and `value` points to
         // an initialized byte buffer of the supplied length.
@@ -279,7 +303,11 @@ fn copy_xattrs_linux(from: &Path, to: &Path) -> Result<()> {
             )
         } != 0
         {
-            return Err(std::io::Error::last_os_error().into());
+            let error = std::io::Error::last_os_error();
+            // one this account may not set (`trusted.*`, `security.*`): the copy goes without it
+            if !refusals.attribute(&error) {
+                return Err(failed(error));
+            }
         }
     }
     Ok(())

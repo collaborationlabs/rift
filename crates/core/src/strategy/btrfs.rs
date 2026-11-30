@@ -4,9 +4,9 @@ use super::reflink::c_path;
 use super::reflink::{
     MetadataTarget, copy_metadata_linux, import_directory_linux, import_directory_linux_filtered,
 };
-use super::{Strategy, StrategyInit};
+use super::{Refusals, Strategy, StrategyInit};
 use crate::filter::CopyFilter;
-use crate::{CopyMode, Error, InitProgress, Result};
+use crate::{CopyMode, CopyReport, Error, InitProgress, Result};
 use std::fs;
 use std::path::Path;
 
@@ -19,7 +19,7 @@ impl Strategy for BtrfsStrategy {
         to: &Path,
         mode: CopyMode,
         filter: &CopyFilter,
-    ) -> Result<()> {
+    ) -> Result<CopyReport> {
         copy_directory_linux(from, to, mode, filter)
     }
 
@@ -36,7 +36,12 @@ impl Strategy for BtrfsStrategy {
     }
 }
 
-fn copy_directory_linux(from: &Path, to: &Path, mode: CopyMode, filter: &CopyFilter) -> Result<()> {
+fn copy_directory_linux(
+    from: &Path,
+    to: &Path,
+    mode: CopyMode,
+    filter: &CopyFilter,
+) -> Result<CopyReport> {
     if !is_btrfs_filesystem(from)? {
         return Err(Error::CowUnavailable(format!(
             "Linux snapshot creation requires btrfs; {} is on another filesystem",
@@ -47,16 +52,23 @@ fn copy_directory_linux(from: &Path, to: &Path, mode: CopyMode, filter: &CopyFil
         return Err(Error::InitializationRequired(from.to_path_buf()));
     }
     match mode {
-        CopyMode::All => create_btrfs_snapshot(from, to),
+        // a snapshot is the source itself, owners and all
+        CopyMode::All => create_btrfs_snapshot(from, to).map(|()| CopyReport::default()),
         CopyMode::Filtered => create_filtered_btrfs_subvolume(from, to, filter),
     }
 }
 
 #[cfg(target_os = "linux")]
-fn create_filtered_btrfs_subvolume(from: &Path, to: &Path, filter: &CopyFilter) -> Result<()> {
+fn create_filtered_btrfs_subvolume(
+    from: &Path,
+    to: &Path,
+    filter: &CopyFilter,
+) -> Result<CopyReport> {
+    let mut refusals = Refusals::note();
     create_btrfs_subvolume(to)?;
-    import_directory_linux_filtered(from, to, &mut |_| {}, filter)?;
-    copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory)
+    import_directory_linux_filtered(from, to, &mut |_| {}, filter, &mut refusals)?;
+    copy_metadata_linux(from, to, MetadataTarget::FileOrDirectory, &mut refusals)?;
+    Ok(refusals.report)
 }
 
 #[cfg(target_os = "linux")]
@@ -86,7 +98,8 @@ fn initialize_directory_linux(
 
     let result = (|| {
         progress(InitProgress::ImportingWorkspace);
-        import_directory_linux(path, &staging, progress)?;
+        // the import replaces the workspace itself: it is the source in every way, or it fails
+        import_directory_linux(path, &staging, progress, &mut Refusals::fail())?;
         progress(InitProgress::ActivatingWorkspace);
         fs::rename(path, &original).map_err(|error| {
             Error::CowUnavailable(format!(
@@ -103,7 +116,12 @@ fn initialize_directory_linux(
                 ))),
             };
         }
-        copy_metadata_linux(&original, path, MetadataTarget::FileOrDirectory)?;
+        copy_metadata_linux(
+            &original,
+            path,
+            MetadataTarget::FileOrDirectory,
+            &mut Refusals::fail(),
+        )?;
         progress(InitProgress::RemovingOriginal);
         fs::remove_dir_all(&original).map_err(|error| {
             Error::CowUnavailable(format!(
@@ -451,7 +469,7 @@ mod linux_tests {
         // permission bitmask for creating a FIFO in this test.
         assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
         assert!(matches!(
-            import_directory_linux(&from, &to, &mut |_| {}),
+            import_directory_linux(&from, &to, &mut |_| {}, &mut Refusals::fail()),
             Err(Error::UnsupportedEntry(path)) if path == fifo
         ));
     }

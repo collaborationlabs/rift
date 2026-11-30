@@ -231,7 +231,7 @@ fn run() -> Result<()> {
             no_git,
             no_default_excludes,
         } => {
-            let destination = manager.create_with_options(
+            let created = manager.create_reporting(
                 Create::new(from.unwrap_or(std::env::current_dir()?))
                     .with_name(name)
                     .with_storage(into),
@@ -251,6 +251,20 @@ fn run() -> Result<()> {
                     .git(!no_git)
                     .default_excludes(!no_default_excludes),
             )?;
+            let destination = created.path;
+            let report = created.report;
+            if report.owners_not_kept > 0 {
+                eprintln!(
+                    "{} copied entries are owned by you: the system would not give them their source's owner",
+                    report.owners_not_kept
+                );
+            }
+            if report.attributes_not_kept > 0 {
+                eprintln!(
+                    "{} extended attributes were left off: the system keeps them to itself",
+                    report.attributes_not_kept
+                );
+            }
             if cli.shell_cwd {
                 eprintln!("created {}", destination.display());
             }

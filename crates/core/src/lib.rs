@@ -27,6 +27,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// A file operation on one entry, named with the entry it was copying.
+    #[error("{operation} {}: {source}", path.display())]
+    Fs {
+        operation: &'static str,
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("{0}")]
     Database(#[from] rusqlite::Error),
     #[error("{0}")]
@@ -74,6 +81,26 @@ pub enum Error {
         command: String,
         message: String,
     },
+}
+
+/// What a copy could not carry over from its source because the system refused it to the
+/// account making the copy. Each such entry is still copied, with that one part left as the
+/// system made it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CopyReport {
+    /// Entries whose copy is owned by the account that made it: the system refused to give the
+    /// copy its source's owner (a file another account owns).
+    pub owners_not_kept: usize,
+    /// Extended attributes left off a copy: the system refused them to this account (macOS's
+    /// `com.apple.rootless`).
+    pub attributes_not_kept: usize,
+}
+
+/// A rift made by `create`, and what its copy could not carry over.
+#[derive(Debug)]
+pub struct Created {
+    pub path: PathBuf,
+    pub report: CopyReport,
 }
 
 pub struct Create {
@@ -294,6 +321,12 @@ impl Manager {
         input: Create,
         options: CreateOptions,
     ) -> Result<PathBuf> {
+        self.create_reporting(input, options)
+            .map(|created| created.path)
+    }
+
+    /// `create_with_options`, with what the copy could not carry over.
+    pub fn create_reporting(&mut self, input: Create, options: CreateOptions) -> Result<Created> {
         let (copy_mode, filter) = options.copy_plan()?;
         let requested = existing_directory(&input.from)?;
         let source = self.workspace_from(&requested)?;
@@ -353,15 +386,18 @@ impl Manager {
             &source.id,
         )?;
 
-        if let Err(error) = self
+        let report = match self
             .strategy
             .copy_directory(&from, &destination, copy_mode, &filter)
         {
-            if destination.exists() {
-                let _ = self.strategy.remove_directory(&destination);
+            Ok(report) => report,
+            Err(error) => {
+                if destination.exists() {
+                    let _ = self.strategy.remove_directory(&destination);
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
 
         let result: Result<()> = (|| {
             marker::write(&destination, &id)?;
@@ -388,7 +424,10 @@ impl Manager {
             &id,
             &source.id,
         )?;
-        Ok(destination)
+        Ok(Created {
+            path: destination,
+            report,
+        })
     }
 
     pub fn init(&mut self, at: impl AsRef<Path>) -> Result<InitOutcome> {
