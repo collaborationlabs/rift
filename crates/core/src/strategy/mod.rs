@@ -1,7 +1,6 @@
-#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
 use crate::Error;
 use crate::filter::CopyFilter;
-use crate::{CopyMode, InitProgress, Result};
+use crate::{CopyMode, CopyReport, InitProgress, Result};
 use std::fs;
 use std::path::Path;
 
@@ -21,7 +20,7 @@ pub(crate) trait Strategy {
         to: &Path,
         mode: CopyMode,
         filter: &CopyFilter,
-    ) -> Result<()>;
+    ) -> Result<CopyReport>;
 
     fn initialize_directory(
         &self,
@@ -66,7 +65,7 @@ impl Strategy for UnsupportedStrategy {
         _to: &Path,
         _mode: CopyMode,
         _filter: &CopyFilter,
-    ) -> Result<()> {
+    ) -> Result<CopyReport> {
         Err(Error::CowUnavailable(
             "no copy-on-write strategy has been implemented for this platform".into(),
         ))
@@ -101,7 +100,7 @@ impl Strategy for TestStrategy {
         to: &Path,
         mode: CopyMode,
         filter: &CopyFilter,
-    ) -> Result<()> {
+    ) -> Result<CopyReport> {
         fs::create_dir(to)?;
         for entry in walkdir::WalkDir::new(from)
             .min_depth(1)
@@ -126,7 +125,7 @@ impl Strategy for TestStrategy {
             }
             fs::copy(entry.path(), destination)?;
         }
-        Ok(())
+        Ok(CopyReport::default())
     }
 }
 
@@ -141,7 +140,190 @@ impl Strategy for FailureStrategy {
         _to: &Path,
         _mode: CopyMode,
         _filter: &CopyFilter,
-    ) -> Result<()> {
+    ) -> Result<CopyReport> {
         Err(Error::CowUnavailable("test failure".into()))
+    }
+}
+
+/// How a copy meets the system's refusal to give an entry's copy its source's owner, or a
+/// protected extended attribute: `fail` (converting a workspace in place, where the copy
+/// replaces the source and must be it in every way), or `note` (a rift, which the account that
+/// makes it may own).
+#[cfg(unix)]
+pub(crate) struct Refusals {
+    keep_going: bool,
+    pub(crate) report: CopyReport,
+}
+
+#[cfg(unix)]
+impl Refusals {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn fail() -> Self {
+        Self {
+            keep_going: false,
+            report: CopyReport::default(),
+        }
+    }
+
+    pub(crate) fn note() -> Self {
+        Self {
+            keep_going: true,
+            report: CopyReport::default(),
+        }
+    }
+
+    // EPERM is the system's refusal; anything else is a failure of the copy
+    fn noted(&self, error: &std::io::Error) -> bool {
+        self.keep_going && error.raw_os_error() == Some(libc::EPERM)
+    }
+
+    /// Whether a refusal to set a copy's owner was noted, the copy keeping the copying account.
+    pub(crate) fn owner(&mut self, error: &std::io::Error) -> bool {
+        let noted = self.noted(error);
+        if noted {
+            self.report.owners_not_kept += 1;
+        }
+        noted
+    }
+
+    /// Whether a refusal to set an extended attribute on a copy was noted, the copy going without.
+    pub(crate) fn attribute(&mut self, error: &std::io::Error) -> bool {
+        let noted = self.noted(error);
+        if noted {
+            self.report.attributes_not_kept += 1;
+        }
+        noted
+    }
+}
+
+/// Gives a copy (`to`) its source's owner and group. Where the system refuses them (an entry
+/// another account owns, or a group this account is not in) and `refusals` notes it, the copy
+/// stays the copying account's own and keeps the source's group where the account may give it,
+/// as `cp -p` does.
+#[cfg(unix)]
+pub(crate) fn copy_owner(
+    to: &std::ffi::CStr,
+    metadata: &fs::Metadata,
+    from: &Path,
+    refusals: &mut Refusals,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: `to` is a valid null-terminated path, and uid/gid come from filesystem metadata.
+    if unsafe { libc::lchown(to.as_ptr(), metadata.uid(), metadata.gid()) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+    let owner_is_ours = metadata.uid() == unsafe { libc::geteuid() };
+    if !refusals.owner(&error) {
+        // the group alone is what was refused only where the owner was already this account's
+        let refused = if owner_is_ours && error.raw_os_error() == Some(libc::EPERM) {
+            "copying the group of"
+        } else {
+            "copying the owner of"
+        };
+        return Err(at(refused, from)(error));
+    }
+    // the owner was the one refused: the group still goes on where this account may give it
+    if owner_is_ours {
+        return Ok(());
+    }
+    // SAFETY: as above; an owner of `uid_t::MAX` (-1) leaves the owner as it is.
+    if unsafe { libc::lchown(to.as_ptr(), libc::uid_t::MAX, metadata.gid()) } != 0 {
+        let error = std::io::Error::last_os_error();
+        // a group this account is not in: the copy keeps the one it was made with
+        if error.raw_os_error() != Some(libc::EPERM) {
+            return Err(at("copying the group of", from)(error));
+        }
+    }
+    Ok(())
+}
+
+/// Names a failed file operation by what it was doing and the source entry it was copying.
+#[cfg(unix)]
+pub(crate) fn at(operation: &'static str, path: &Path) -> impl Fn(std::io::Error) -> Error {
+    move |source| Error::Fs {
+        operation,
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod refusal_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    // What the system answers this account for giving `path` another account's owner (root's),
+    // or nothing when the account is root, which may give any owner.
+    fn owner_refused(path: &Path) -> Option<std::io::Error> {
+        use std::os::unix::ffi::OsStrExt;
+
+        // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return None;
+        }
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a valid C string; a group of `gid_t::MAX` (-1) leaves the group.
+        let result = unsafe { libc::lchown(path.as_ptr(), 0, libc::gid_t::MAX) };
+        assert_ne!(result, 0, "an account that is not root gave root a file");
+        Some(std::io::Error::last_os_error())
+    }
+
+    #[test]
+    fn a_rift_notes_an_owner_the_system_refuses_and_a_conversion_fails_on_it() {
+        let temp = TempDir::new().unwrap();
+        let file = temp.path().join("file");
+        fs::write(&file, "kept").unwrap();
+        let Some(refused) = owner_refused(&file) else {
+            eprintln!("skipped: running as root, which may give any owner");
+            return;
+        };
+
+        let mut rift = Refusals::note();
+        assert!(rift.owner(&refused));
+        assert_eq!(rift.report.owners_not_kept, 1);
+        assert_eq!(rift.report.attributes_not_kept, 0);
+
+        let mut conversion = Refusals::fail();
+        assert!(!conversion.owner(&refused));
+        assert_eq!(conversion.report, CopyReport::default());
+    }
+
+    #[test]
+    fn only_the_system_s_refusal_is_noted() {
+        let mut rift = Refusals::note();
+        for other in [libc::EACCES, libc::ENOSPC, libc::EIO] {
+            let error = std::io::Error::from_raw_os_error(other);
+            assert!(!rift.owner(&error));
+            assert!(!rift.attribute(&error));
+        }
+        assert!(rift.attribute(&std::io::Error::from_raw_os_error(libc::EPERM)));
+        assert_eq!(
+            rift.report,
+            CopyReport {
+                owners_not_kept: 0,
+                attributes_not_kept: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn a_file_error_names_what_it_was_doing_and_the_entry() {
+        let error = at("copying the owner of", Path::new("/home/a/.viminfo"))(
+            std::io::Error::from_raw_os_error(libc::EPERM),
+        );
+        assert!(matches!(
+            &error,
+            Error::Fs { operation: "copying the owner of", path, .. } if path == Path::new("/home/a/.viminfo")
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "copying the owner of /home/a/.viminfo: {}",
+                std::io::Error::from_raw_os_error(libc::EPERM)
+            )
+        );
     }
 }

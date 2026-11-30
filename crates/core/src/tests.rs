@@ -926,7 +926,7 @@ impl Strategy for InitializingStrategy {
         _to: &Path,
         _mode: CopyMode,
         _filter: &crate::filter::CopyFilter,
-    ) -> Result<()> {
+    ) -> Result<CopyReport> {
         unreachable!()
     }
 
@@ -1449,13 +1449,61 @@ impl Strategy for PartialFailureStrategy {
         to: &Path,
         _mode: CopyMode,
         _filter: &crate::filter::CopyFilter,
-    ) -> Result<()> {
+    ) -> Result<CopyReport> {
         fs::create_dir(to)?;
         fs::write(to.join("copied-before-failure.txt"), "partial")?;
         fs::create_dir(to.join("nested"))?;
         fs::write(to.join("nested/file.txt"), "partial")?;
         Err(Error::CowUnavailable("partial failure".into()))
     }
+}
+
+// Copies as `TestStrategy` does, and answers as a copy that met refusals would.
+struct ReportingStrategy;
+
+impl Strategy for ReportingStrategy {
+    fn copy_directory(
+        &self,
+        from: &Path,
+        to: &Path,
+        mode: CopyMode,
+        filter: &crate::filter::CopyFilter,
+    ) -> Result<CopyReport> {
+        TestStrategy.copy_directory(from, to, mode, filter)?;
+        Ok(CopyReport {
+            owners_not_kept: 2,
+            attributes_not_kept: 1,
+        })
+    }
+}
+
+#[test]
+fn create_answers_with_what_the_copy_could_not_carry_over() {
+    let temp = TempDir::new().unwrap();
+    let source = source(&temp);
+    let mut manager = Manager::with_strategy(
+        temp.path().join("registry.sqlite"),
+        Box::new(ReportingStrategy),
+    )
+    .unwrap();
+    manager.init(&source).unwrap();
+
+    let created = manager
+        .create_reporting(
+            Create::new(&source).with_name(Some("child".into())),
+            CreateOptions::default(),
+        )
+        .unwrap();
+
+    assert!(created.path.ends_with("child"));
+    assert!(created.path.is_dir());
+    assert_eq!(
+        created.report,
+        CopyReport {
+            owners_not_kept: 2,
+            attributes_not_kept: 1,
+        }
+    );
 }
 
 #[test]

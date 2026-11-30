@@ -1,5 +1,5 @@
-use super::Strategy;
-use crate::{CopyMode, Error, Result, filter::CopyFilter};
+use super::{Refusals, Strategy, at, copy_owner};
+use crate::{CopyMode, CopyReport, Error, Result, filter::CopyFilter};
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -13,21 +13,33 @@ impl Strategy for ApfsStrategy {
         to: &Path,
         mode: CopyMode,
         filter: &CopyFilter,
-    ) -> Result<()> {
+    ) -> Result<CopyReport> {
         match mode {
-            CopyMode::All => clone_path_apfs(from, to),
-            CopyMode::Filtered => clone_filtered_directory_apfs(from, to, filter),
+            // the whole tree in one clone: what it cannot give the copy, it leaves as the caller's
+            CopyMode::All => {
+                clone_path_apfs(from, to, Cloned::Workspace).map(|()| CopyReport::default())
+            }
+            CopyMode::Filtered => {
+                let mut refusals = Refusals::note();
+                clone_filtered_directory_apfs(from, to, filter, &mut refusals)?;
+                Ok(refusals.report)
+            }
         }
     }
 }
 
-fn clone_filtered_directory_apfs(from: &Path, to: &Path, filter: &CopyFilter) -> Result<()> {
+fn clone_filtered_directory_apfs(
+    from: &Path,
+    to: &Path,
+    filter: &CopyFilter,
+    refusals: &mut Refusals,
+) -> Result<()> {
     use std::collections::HashMap;
     use std::os::unix::fs::MetadataExt;
 
     let mut hard_links = HashMap::new();
     let mut directories = Vec::new();
-    fs::create_dir(to)?;
+    fs::create_dir(to).map_err(at("making the folder", to))?;
     for entry in WalkDir::new(from)
         .min_depth(1)
         .follow_links(false)
@@ -41,38 +53,48 @@ fn clone_filtered_directory_apfs(from: &Path, to: &Path, filter: &CopyFilter) ->
                 .strip_prefix(from)
                 .map_err(|error| Error::Path(error.to_string()))?,
         );
-        let metadata = fs::symlink_metadata(source)?;
+        let metadata = fs::symlink_metadata(source).map_err(at("reading", source))?;
         let file_type = metadata.file_type();
         if file_type.is_dir() {
-            fs::create_dir(&destination)?;
+            fs::create_dir(&destination).map_err(at("making the folder for", source))?;
             directories.push((source.to_path_buf(), destination));
         } else if file_type.is_file() {
             let key = (metadata.dev(), metadata.ino());
             // A further link shares the inode whose metadata the first one already copied.
             if let Some(existing) = hard_links.get(&key) {
-                fs::hard_link(existing, &destination)?;
+                fs::hard_link(existing, &destination).map_err(at("linking the copy of", source))?;
                 continue;
             }
-            clone_path_apfs(source, &destination)?;
+            clone_path_apfs(source, &destination, Cloned::Entry)?;
             if metadata.nlink() > 1 {
                 hard_links.insert(key, destination.clone());
             }
-            copy_metadata_apfs(source, &destination, MetadataTarget::ClonedFile)?;
+            copy_metadata_apfs(source, &destination, MetadataTarget::ClonedFile, refusals)?;
         } else if file_type.is_symlink() {
-            std::os::unix::fs::symlink(fs::read_link(source)?, &destination)?;
-            copy_metadata_apfs(source, &destination, MetadataTarget::Symlink)?;
+            let target = fs::read_link(source).map_err(at("reading the link", source))?;
+            std::os::unix::fs::symlink(target, &destination)
+                .map_err(at("copying the link", source))?;
+            copy_metadata_apfs(source, &destination, MetadataTarget::Symlink, refusals)?;
         } else {
             return Err(Error::UnsupportedEntry(source.to_path_buf()));
         }
     }
     for (source, destination) in directories.into_iter().rev() {
-        copy_metadata_apfs(&source, &destination, MetadataTarget::Directory)?;
+        copy_metadata_apfs(&source, &destination, MetadataTarget::Directory, refusals)?;
     }
-    copy_metadata_apfs(from, to, MetadataTarget::Directory)?;
+    copy_metadata_apfs(from, to, MetadataTarget::Directory, refusals)?;
     Ok(())
 }
 
-fn clone_path_apfs(from: &Path, to: &Path) -> Result<()> {
+// What one `clonefile` copies: one entry, or the whole workspace, whose failure can be the
+// source's or the destination's.
+#[derive(Clone, Copy)]
+enum Cloned {
+    Entry,
+    Workspace,
+}
+
+fn clone_path_apfs(from: &Path, to: &Path, cloned: Cloned) -> Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
@@ -86,11 +108,19 @@ fn clone_path_apfs(from: &Path, to: &Path) -> Result<()> {
     if result == 0 {
         return Ok(());
     }
-    Err(Error::CowUnavailable(format!(
-        "failed to clone {}: {}",
-        from.display(),
-        std::io::Error::last_os_error()
-    )))
+    let error = std::io::Error::last_os_error();
+    // The filesystem cannot clone (not APFS, or across volumes); any other failure is this
+    // entry's (one this account may not read).
+    if matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EXDEV)) {
+        return Err(Error::CowUnavailable(format!(
+            "failed to clone {}: {error}",
+            from.display()
+        )));
+    }
+    Err(match cloned {
+        Cloned::Entry => at("cloning", from)(error),
+        Cloned::Workspace => at("cloning the workspace into", to)(error),
+    })
 }
 
 // macOS refuses `setxattr` on an entry without write permission, and most
@@ -106,21 +136,23 @@ enum MetadataTarget {
     Symlink,
 }
 
-fn copy_metadata_apfs(from: &Path, to: &Path, target: MetadataTarget) -> Result<()> {
+fn copy_metadata_apfs(
+    from: &Path,
+    to: &Path,
+    target: MetadataTarget,
+    refusals: &mut Refusals,
+) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let metadata = fs::symlink_metadata(from)?;
+    let metadata = fs::symlink_metadata(from).map_err(at("reading", from))?;
     let destination = c_path(to)?;
-    // SAFETY: `destination` is a valid null-terminated path, and uid/gid come
-    // from filesystem metadata for `from`.
-    if unsafe { libc::lchown(destination.as_ptr(), metadata.uid(), metadata.gid()) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
+    copy_owner(&destination, &metadata, from, refusals)?;
     if !matches!(target, MetadataTarget::ClonedFile) {
-        copy_xattrs_apfs(from, to)?;
+        copy_xattrs_apfs(from, to, refusals)?;
     }
     if !matches!(target, MetadataTarget::Symlink) {
-        fs::set_permissions(to, fs::Permissions::from_mode(metadata.mode()))?;
+        fs::set_permissions(to, fs::Permissions::from_mode(metadata.mode()))
+            .map_err(at("copying the mode of", from))?;
     }
     let times = [
         libc::timespec {
@@ -143,20 +175,23 @@ fn copy_metadata_apfs(from: &Path, to: &Path, target: MetadataTarget) -> Result<
         )
     } != 0
     {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(at("copying the times of", from)(
+            std::io::Error::last_os_error(),
+        ));
     }
     Ok(())
 }
 
-fn copy_xattrs_apfs(from: &Path, to: &Path) -> Result<()> {
-    let from = c_path(from)?;
+fn copy_xattrs_apfs(from_path: &Path, to: &Path, refusals: &mut Refusals) -> Result<()> {
+    let failed = at("copying the extended attributes of", from_path);
+    let from = c_path(from_path)?;
     let to = c_path(to)?;
     // SAFETY: `from` is a valid C path. A null buffer with size 0 asks the
     // kernel for the required list size.
     let size =
         unsafe { libc::listxattr(from.as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) };
     if size < 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(failed(std::io::Error::last_os_error()));
     }
     let mut names = vec![0_u8; size as usize];
     // SAFETY: `names` was allocated with the size reported by the previous
@@ -171,7 +206,7 @@ fn copy_xattrs_apfs(from: &Path, to: &Path) -> Result<()> {
             )
         } < 0
     {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(failed(std::io::Error::last_os_error()));
     }
     for name in names
         .split(|byte| *byte == 0)
@@ -192,7 +227,7 @@ fn copy_xattrs_apfs(from: &Path, to: &Path) -> Result<()> {
             )
         };
         if size < 0 {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(failed(std::io::Error::last_os_error()));
         }
         let mut value = vec![0_u8; size as usize];
         // SAFETY: `value` was allocated with the exact size reported by
@@ -209,23 +244,33 @@ fn copy_xattrs_apfs(from: &Path, to: &Path) -> Result<()> {
                 )
             } < 0
         {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(failed(std::io::Error::last_os_error()));
         }
-        // SAFETY: `to`, `name`, and `value` are valid for the duration of the
-        // call. `XATTR_NOFOLLOW` keeps symlink behavior consistent.
-        if unsafe {
-            libc::setxattr(
-                to.as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-                libc::XATTR_NOFOLLOW,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
+        if let Err(error) = set_xattr_apfs(&to, &name, &value) {
+            // one the system keeps to itself (`com.apple.rootless`): the copy goes without it
+            if !refusals.attribute(&error) {
+                return Err(failed(error));
+            }
         }
+    }
+    Ok(())
+}
+
+fn set_xattr_apfs(to: &std::ffi::CStr, name: &std::ffi::CStr, value: &[u8]) -> std::io::Result<()> {
+    // SAFETY: `to`, `name`, and `value` are valid for the duration of the
+    // call. `XATTR_NOFOLLOW` keeps symlink behavior consistent.
+    if unsafe {
+        libc::setxattr(
+            to.as_ptr(),
+            name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -241,6 +286,7 @@ fn c_path(path: &Path) -> Result<std::ffi::CString> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     #[test]
@@ -407,6 +453,161 @@ mod tests {
                 libc::XATTR_NOFOLLOW,
             )
         }
+    }
+
+    // A regular file another account owns, linked into `dir` (a hard link keeps its owner), or
+    // nothing where this machine has none this account may link: an account that is not root
+    // cannot make one.
+    fn foreign_file_in(dir: &Path) -> Option<PathBuf> {
+        // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        // root may give any owner: nothing is refused it
+        if me == 0 {
+            return None;
+        }
+        let linked = dir.join("foreign");
+        ["/Library/Preferences", "/private/var/db"]
+            .iter()
+            .filter_map(|folder| fs::read_dir(folder).ok())
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                fs::symlink_metadata(path)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.uid() != me)
+                    && fs::read(path).is_ok()
+            })
+            .find(|path| fs::hard_link(path, &linked).is_ok())
+            .map(|_| linked)
+    }
+
+    #[test]
+    fn a_rift_keeps_its_own_owner_for_an_entry_another_account_owns() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("own.txt"), "mine").unwrap();
+        let Some(foreign) = foreign_file_in(&source) else {
+            eprintln!("skipped: no file of another account could be linked here");
+            return;
+        };
+
+        let report = ApfsStrategy
+            .copy_directory(
+                &source,
+                &destination,
+                CopyMode::Filtered,
+                &CopyFilter::default(),
+            )
+            .unwrap();
+
+        assert_eq!(report.owners_not_kept, 1);
+        let copy = destination.join("foreign");
+        assert_eq!(fs::read(&copy).unwrap(), fs::read(&foreign).unwrap());
+        // the group goes on where this account is in it (a file of root's in `staff`, as most
+        // under `/Library/Preferences` are)
+        let group = fs::metadata(&foreign).unwrap().gid();
+        // SAFETY: a null list with size 0 asks for the number of groups; the second call fills
+        // a list of that size.
+        let groups = unsafe {
+            let count = libc::getgroups(0, std::ptr::null_mut());
+            let mut groups = vec![0; count as usize];
+            libc::getgroups(count, groups.as_mut_ptr());
+            groups
+        };
+        if groups.contains(&group) {
+            assert_eq!(fs::metadata(&copy).unwrap().gid(), group);
+        }
+        // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+        assert_eq!(fs::metadata(&copy).unwrap().uid(), unsafe {
+            libc::geteuid()
+        });
+        assert_eq!(
+            fs::read_to_string(destination.join("own.txt")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[test]
+    fn a_copy_that_must_keep_every_owner_fails_naming_the_entry_and_what_it_was_doing() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let Some(foreign) = foreign_file_in(&source) else {
+            eprintln!("skipped: no file of another account could be linked here");
+            return;
+        };
+
+        let error = clone_filtered_directory_apfs(
+            &source,
+            &temp.path().join("destination"),
+            &CopyFilter::default(),
+            &mut Refusals::fail(),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, Error::Fs { operation: "copying the owner of", path, .. } if *path == foreign),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("copying the owner of {}: ", foreign.display())),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_file_this_account_may_not_read_fails_the_copy_naming_it_not_as_a_filesystem_without_clones()
+     {
+        // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root may read any file");
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let secret = source.join("secret.key");
+        fs::write(&secret, "key").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let error = ApfsStrategy
+            .copy_directory(
+                &source,
+                &temp.path().join("destination"),
+                CopyMode::Filtered,
+                &CopyFilter::default(),
+            )
+            .unwrap_err();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(
+            matches!(&error, Error::Fs { operation: "cloning", path, .. } if *path == secret),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_attribute_the_system_keeps_to_itself_is_left_off_a_rift() {
+        let temp = TempDir::new().unwrap();
+        let folder = temp.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let to = c_path(&folder).unwrap();
+
+        let Err(refused) = set_xattr_apfs(&to, c"com.apple.rootless", b"") else {
+            eprintln!(
+                "skipped: this Mac lets the attribute be set (System Integrity Protection off)"
+            );
+            return;
+        };
+
+        let mut rift = Refusals::note();
+        assert!(rift.attribute(&refused), "{refused}");
+        assert_eq!(rift.report.attributes_not_kept, 1);
+        assert!(!Refusals::fail().attribute(&refused));
     }
 
     // Git's objects are read-only, and macOS gives most files an attribute

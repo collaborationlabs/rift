@@ -1,4 +1,4 @@
-use rift::{CopyMode, Create, CreateOptions, Error, HookMode, Manager, RemoveOptions};
+use rift::{CopyMode, Create, CreateOptions, Created, Error, HookMode, Manager, RemoveOptions};
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
@@ -28,6 +28,8 @@ enum Command {
         git: Option<bool>,
         #[serde(rename = "defaultExcludes")]
         default_excludes: Option<bool>,
+        // answer with what the copy could not carry over, beside the path
+        report: Option<bool>,
     },
     Remove {
         at: PathBuf,
@@ -49,6 +51,25 @@ enum Value {
     Empty(()),
     Path(Option<PathBuf>),
     Paths(Vec<PathBuf>),
+    Created(CreatedValue),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreatedValue {
+    path: PathBuf,
+    owners_not_kept: usize,
+    attributes_not_kept: usize,
+}
+
+impl From<Created> for CreatedValue {
+    fn from(created: Created) -> Self {
+        Self {
+            path: created.path,
+            owners_not_kept: created.report.owners_not_kept,
+            attributes_not_kept: created.report.attributes_not_kept,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -80,6 +101,7 @@ impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         let (code, path) = match &error {
             Error::Io(_) => ("io", None),
+            Error::Fs { path, .. } => ("io", Some(path.clone())),
             Error::Database(_) => ("database", None),
             Error::Walk(_) => ("walk", None),
             Error::Path(_) => ("invalid_path", None),
@@ -135,8 +157,9 @@ fn execute(input: &str) -> Result<Value, Failure> {
             include,
             git,
             default_excludes,
+            report,
         } => manager
-            .create_with_options(
+            .create_reporting(
                 Create::new(from).with_name(name).with_storage(into),
                 CreateOptions::default()
                     .copy_mode(if copy_all.unwrap_or(false) {
@@ -154,7 +177,13 @@ fn execute(input: &str) -> Result<Value, Failure> {
                     .git(git.unwrap_or(true))
                     .default_excludes(default_excludes.unwrap_or(true)),
             )
-            .map(|path| Value::Path(Some(path)))
+            .map(|created| {
+                if report.unwrap_or(false) {
+                    Value::Created(created.into())
+                } else {
+                    Value::Path(Some(created.path))
+                }
+            })
             .map_err(Failure::from),
         Command::Remove { at, all, hooks } => {
             let options = RemoveOptions::default().hook_mode(if hooks.unwrap_or(true) {
@@ -456,6 +485,57 @@ mod tests {
         assert_eq!(config["error"]["path"], "/tmp/app/.rift.toml");
         assert_eq!(hook["error"]["code"], "hook_failed");
         assert_eq!(hook["error"]["path"], "/tmp/app");
+    }
+
+    #[test]
+    fn a_file_error_is_exposed_as_io_with_the_entry_it_was_copying() {
+        let response = serde_json::to_value(Response::Error {
+            error: Error::Fs {
+                operation: "copying the owner of",
+                path: PathBuf::from("/tmp/app/.viminfo"),
+                source: std::io::Error::from_raw_os_error(1),
+            }
+            .into(),
+        })
+        .unwrap();
+
+        assert_eq!(response["error"]["code"], "io");
+        assert_eq!(response["error"]["path"], "/tmp/app/.viminfo");
+        assert_eq!(
+            response["error"]["message"],
+            format!(
+                "copying the owner of /tmp/app/.viminfo: {}",
+                std::io::Error::from_raw_os_error(1)
+            )
+        );
+    }
+
+    #[test]
+    fn a_created_rift_is_answered_with_its_report_when_asked() {
+        let request = serde_json::from_str::<Request>(
+            r#"{"command": "create", "from": "/tmp/app", "report": true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            request.command,
+            Command::Create {
+                report: Some(true),
+                ..
+            }
+        ));
+
+        let response = serde_json::to_value(Response::Ok {
+            value: Value::Created(CreatedValue {
+                path: PathBuf::from("/tmp/child"),
+                owners_not_kept: 2,
+                attributes_not_kept: 1,
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            response["value"],
+            serde_json::json!({ "path": "/tmp/child", "ownersNotKept": 2, "attributesNotKept": 1 })
+        );
     }
 
     #[test]

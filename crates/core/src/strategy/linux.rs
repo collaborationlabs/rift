@@ -1,6 +1,6 @@
 use super::{Strategy, StrategyInit, btrfs::BtrfsStrategy, reflink::LinuxReflinkStrategy};
 use crate::filter::CopyFilter;
-use crate::{CopyMode, Error, InitProgress, Result};
+use crate::{CopyMode, CopyReport, Error, InitProgress, Result};
 use std::fs;
 use std::path::Path;
 
@@ -13,7 +13,7 @@ impl Strategy for LinuxStrategy {
         to: &Path,
         mode: CopyMode,
         filter: &CopyFilter,
-    ) -> Result<()> {
+    ) -> Result<CopyReport> {
         match filesystem(from)? {
             Filesystem::Btrfs => BtrfsStrategy.copy_directory(from, to, mode, filter),
             Filesystem::Other => LinuxReflinkStrategy.copy_directory(from, to, mode, filter),
