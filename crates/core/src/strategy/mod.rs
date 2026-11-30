@@ -146,9 +146,10 @@ impl Strategy for FailureStrategy {
 }
 
 /// How a copy meets the system's refusal to give an entry's copy its source's owner, or a
-/// protected extended attribute: `fail` (converting a workspace in place, where the copy
-/// replaces the source and must be it in every way), or `note` (a rift, which the account that
-/// makes it may own).
+/// protected extended attribute, and a special file it cannot copy (a socket, a FIFO, a device):
+/// `fail` (converting a workspace in place, where the copy replaces the source and must be it in
+/// every way), or `note` (a rift, which the account that makes it may own, and which leaves a
+/// special file out).
 #[cfg(unix)]
 pub(crate) struct Refusals {
     keep_going: bool,

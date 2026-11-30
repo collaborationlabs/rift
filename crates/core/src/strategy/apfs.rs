@@ -694,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_that_must_be_the_source_fails_on_a_socket_naming_it() {
+    fn a_copy_that_must_be_the_source_fails_on_the_first_special_file_naming_it() {
         let temp = TempDir::new().unwrap();
         let (source, _listener) = workspace_with_special_files(temp.path());
 
