@@ -83,10 +83,12 @@ pub enum Error {
     },
 }
 
-/// What a copy could not carry over from its source because the system refused it to the
-/// account making the copy. Each such entry is still copied, with that one part left as the
-/// system made it. A copy of the whole tree in one call (`CopyMode::All` on APFS, a btrfs
-/// snapshot) is made by the system as it may, and counts none.
+/// What a copy could not carry over from its source. An owner or an attribute the system refused
+/// to the account making the copy leaves that entry copied, with that one part left as the system
+/// made it. A special file (a socket, a FIFO, a device) is left out of the copy whole: a copy of
+/// one would be a name with nothing behind it (no process listens on a copied socket). A copy of
+/// the whole tree in one call (`CopyMode::All` on APFS, a btrfs snapshot) is made by the system as
+/// it may, and counts none.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CopyReport {
     /// Entries whose copy has the copying account's owner or group in place of its source's: the
@@ -95,6 +97,9 @@ pub struct CopyReport {
     /// Extended attributes left off a copy: the system refused them to this account (macOS's
     /// `com.apple.rootless`).
     pub attributes_not_kept: usize,
+    /// Sockets, FIFOs and device files the copy left out (git's file-system monitor keeps a
+    /// socket in a repository's `.git`).
+    pub special_files_left_out: usize,
 }
 
 /// A rift made by `create`, and what its copy could not carry over.

@@ -1473,6 +1473,7 @@ impl Strategy for ReportingStrategy {
         Ok(CopyReport {
             owners_not_kept: 2,
             attributes_not_kept: 1,
+            special_files_left_out: 3,
         })
     }
 }
@@ -1502,6 +1503,7 @@ fn create_answers_with_what_the_copy_could_not_carry_over() {
         CopyReport {
             owners_not_kept: 2,
             attributes_not_kept: 1,
+            special_files_left_out: 3,
         }
     );
 }

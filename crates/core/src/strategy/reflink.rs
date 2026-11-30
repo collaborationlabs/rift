@@ -140,7 +140,7 @@ fn import_directory_linux_with_filter(
                 .map_err(at("copying the link", source))?;
             copy_metadata_linux(source, &destination, MetadataTarget::Symlink, refusals)?;
         } else {
-            return Err(Error::UnsupportedEntry(source.to_path_buf()));
+            refusals.special_file(source)?;
         }
         progress(InitProgress::ImportedEntries { entries });
     }

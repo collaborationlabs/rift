@@ -60,6 +60,7 @@ struct CreatedValue {
     path: PathBuf,
     owners_not_kept: usize,
     attributes_not_kept: usize,
+    special_files_left_out: usize,
 }
 
 impl From<Created> for CreatedValue {
@@ -68,6 +69,7 @@ impl From<Created> for CreatedValue {
             path: created.path,
             owners_not_kept: created.report.owners_not_kept,
             attributes_not_kept: created.report.attributes_not_kept,
+            special_files_left_out: created.report.special_files_left_out,
         }
     }
 }
@@ -529,12 +531,18 @@ mod tests {
                 path: PathBuf::from("/tmp/child"),
                 owners_not_kept: 2,
                 attributes_not_kept: 1,
+                special_files_left_out: 3,
             }),
         })
         .unwrap();
         assert_eq!(
             response["value"],
-            serde_json::json!({ "path": "/tmp/child", "ownersNotKept": 2, "attributesNotKept": 1 })
+            serde_json::json!({
+                "path": "/tmp/child",
+                "ownersNotKept": 2,
+                "attributesNotKept": 1,
+                "specialFilesLeftOut": 3
+            })
         );
     }
 

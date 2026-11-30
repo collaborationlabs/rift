@@ -76,7 +76,7 @@ fn clone_filtered_directory_apfs(
                 .map_err(at("copying the link", source))?;
             copy_metadata_apfs(source, &destination, MetadataTarget::Symlink, refusals)?;
         } else {
-            return Err(Error::UnsupportedEntry(source.to_path_buf()));
+            refusals.special_file(source)?;
         }
     }
     for (source, destination) in directories.into_iter().rev() {
@@ -285,7 +285,7 @@ fn c_path(path: &Path) -> Result<std::ffi::CString> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -608,6 +608,109 @@ mod tests {
         assert!(rift.attribute(&refused), "{refused}");
         assert_eq!(rift.report.attributes_not_kept, 1);
         assert!(!Refusals::fail().attribute(&refused));
+    }
+
+    // A socket's path may be at most 104 bytes on macOS, shorter than a temporary folder's nested
+    // paths: it is bound beside the temporary folder's root and moved into place.
+    fn make_socket(temp: &Path, path: &Path) -> std::os::unix::net::UnixListener {
+        let bound = temp.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&bound).unwrap();
+        fs::rename(&bound, path).unwrap();
+        listener
+    }
+
+    fn make_fifo(path: &Path) {
+        let name = c_path(path).unwrap();
+        // SAFETY: `name` is a valid C path and the mode is a plain permission mask.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    // git's file-system monitor keeps its socket in the repository's `.git`; one in a repository
+    // nested in the workspace is copied with the rest of it.
+    fn workspace_with_special_files(temp: &Path) -> (PathBuf, std::os::unix::net::UnixListener) {
+        let source = temp.join("source");
+        fs::create_dir_all(source.join("nested/.git")).unwrap();
+        fs::write(source.join("nested/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(source.join("file.txt"), "kept").unwrap();
+        let listener = make_socket(temp, &source.join("nested/.git/fsmonitor--daemon.ipc"));
+        make_fifo(&source.join("pipe"));
+        (source, listener)
+    }
+
+    #[test]
+    fn a_rift_leaves_out_sockets_and_fifos_and_counts_them() {
+        let temp = TempDir::new().unwrap();
+        let (source, _listener) = workspace_with_special_files(temp.path());
+        let destination = temp.path().join("destination");
+
+        let report = ApfsStrategy
+            .copy_directory(
+                &source,
+                &destination,
+                CopyMode::Filtered,
+                &CopyFilter::default(),
+            )
+            .unwrap();
+
+        assert_eq!(report.special_files_left_out, 2);
+        assert_eq!(
+            fs::read_to_string(destination.join("file.txt")).unwrap(),
+            "kept"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("nested/.git/HEAD")).unwrap(),
+            "ref: refs/heads/main\n"
+        );
+        for left_out in ["nested/.git/fsmonitor--daemon.ipc", "pipe"] {
+            assert!(
+                fs::symlink_metadata(destination.join(left_out)).is_err(),
+                "{left_out} was copied"
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_tree_clone_keeps_sockets_and_fifos_as_the_system_clones_them() {
+        let temp = TempDir::new().unwrap();
+        let (source, _listener) = workspace_with_special_files(temp.path());
+        let destination = temp.path().join("destination");
+
+        let report = ApfsStrategy
+            .copy_directory(&source, &destination, CopyMode::All, &CopyFilter::default())
+            .unwrap();
+
+        assert_eq!(report, CopyReport::default());
+        assert_eq!(
+            fs::read_to_string(destination.join("file.txt")).unwrap(),
+            "kept"
+        );
+        let kept = |path: &str| {
+            fs::symlink_metadata(destination.join(path))
+                .unwrap()
+                .file_type()
+        };
+        assert!(kept("nested/.git/fsmonitor--daemon.ipc").is_socket());
+        assert!(kept("pipe").is_fifo());
+    }
+
+    #[test]
+    fn a_copy_that_must_be_the_source_fails_on_the_first_special_file_naming_it() {
+        let temp = TempDir::new().unwrap();
+        let (source, _listener) = workspace_with_special_files(temp.path());
+
+        let error = clone_filtered_directory_apfs(
+            &source,
+            &temp.path().join("destination"),
+            &CopyFilter::default(),
+            &mut Refusals::fail(),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(&error, Error::UnsupportedEntry(path)
+                if *path == source.join("nested/.git/fsmonitor--daemon.ipc") || *path == source.join("pipe")),
+            "{error}"
+        );
     }
 
     // Git's objects are read-only, and macOS gives most files an attribute
