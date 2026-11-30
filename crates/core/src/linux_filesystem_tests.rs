@@ -1,5 +1,5 @@
 use crate::test_support::linux_extents::{assert_shared_extents_when_reliable, is_btrfs_subvolume};
-use crate::{Create, Error, InitOutcome, Manager};
+use crate::{Create, CreateOptions, Error, InitOutcome, Manager};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -118,6 +118,11 @@ fn production_supported_linux_filesystem_cleans_partial_copy_failure() {
     if !requires_supported_linux_filesystem_tests() {
         return;
     }
+    // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root may read any file, so nothing fails the copy");
+        return;
+    }
     let temp = current_filesystem_temp();
     let source = rich_git_workspace(temp.path());
     let registry = temp.path().join("registry.sqlite");
@@ -125,25 +130,54 @@ fn production_supported_linux_filesystem_cleans_partial_copy_failure() {
     manager.init(&source).unwrap();
     assert_only_registered_path(&manager, &source);
 
-    let fifo = source.join("fifo");
-    make_fifo(&fifo);
+    let unreadable = source.join("unreadable.txt");
+    fs::write(&unreadable, "secret").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
     let storage = temp.path().join(".rifts/source");
-    let expected = storage.join("unsupported-entry");
+    let expected = storage.join("unreadable-entry");
 
     let error = manager
         .create(Create {
             from: source.clone(),
-            name: Some("unsupported-entry".into()),
+            name: Some("unreadable-entry".into()),
             into: None,
         })
         .unwrap_err();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
 
-    assert!(matches!(error, Error::UnsupportedEntry(path) if path == fifo));
+    assert!(
+        matches!(&error, Error::Fs { path, .. } if *path == unreadable),
+        "{error}"
+    );
     assert!(source.join(".rift").exists());
     assert!(!expected.exists());
     assert!(manager.list(&source).unwrap().is_empty());
     assert_only_registered_path(&manager, &source);
     assert_reflink_probe_cleaned_up(&storage);
+}
+
+#[test]
+fn production_supported_linux_filesystem_leaves_out_and_counts_a_fifo() {
+    if !requires_supported_linux_filesystem_tests() {
+        return;
+    }
+    let temp = current_filesystem_temp();
+    let source = rich_git_workspace(temp.path());
+    let registry = temp.path().join("registry.sqlite");
+    let mut manager = Manager::open(&registry).unwrap();
+    manager.init(&source).unwrap();
+    make_fifo(&source.join("fifo"));
+
+    let created = manager
+        .create_reporting(
+            Create::new(&source).with_name(Some("with-fifo".into())),
+            CreateOptions::default(),
+        )
+        .unwrap();
+
+    assert_eq!(created.report.special_files_left_out, 1);
+    assert!(fs::symlink_metadata(created.path.join("fifo")).is_err());
+    assert_rich_copy(&created.path);
 }
 
 fn requires_supported_linux_filesystem_tests() -> bool {

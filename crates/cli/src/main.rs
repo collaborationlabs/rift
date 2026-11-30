@@ -269,6 +269,15 @@ fn run() -> Result<()> {
                     "{count} extended attributes were left off: the system keeps them to itself"
                 ),
             }
+            match report.special_files_left_out {
+                0 => {}
+                1 => eprintln!(
+                    "1 socket, FIFO or device file was left out: a copy of one is not the thing it stands for"
+                ),
+                count => eprintln!(
+                    "{count} sockets, FIFOs or device files were left out: a copy of one is not the thing it stands for"
+                ),
+            }
             if cli.shell_cwd {
                 eprintln!("created {}", destination.display());
             }

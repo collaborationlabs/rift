@@ -25,6 +25,8 @@ export interface Created {
   ownersNotKept: number
   /** Extended attributes left off a copy: the system refused them (macOS's `com.apple.rootless`). */
   attributesNotKept: number
+  /** Sockets, FIFOs and device files left out of the copy (git's file-system monitor keeps a socket in a repository's `.git`). */
+  specialFilesLeftOut: number
 }
 
 export interface RemoveOptions extends AtOptions {

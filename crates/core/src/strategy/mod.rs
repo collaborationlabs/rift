@@ -186,6 +186,16 @@ impl Refusals {
         noted
     }
 
+    /// Leaves a special file (a socket, a FIFO, a device) out of a rift, counted. A conversion,
+    /// which replaces the source, fails on one, naming it.
+    pub(crate) fn special_file(&mut self, source: &Path) -> Result<()> {
+        if !self.keep_going {
+            return Err(Error::UnsupportedEntry(source.to_path_buf()));
+        }
+        self.report.special_files_left_out += 1;
+        Ok(())
+    }
+
     /// Whether a refusal to set an extended attribute on a copy was noted, the copy going without.
     pub(crate) fn attribute(&mut self, error: &std::io::Error) -> bool {
         let noted = self.noted(error);
@@ -292,6 +302,18 @@ mod refusal_tests {
     }
 
     #[test]
+    fn a_rift_leaves_out_a_special_file_and_a_conversion_fails_naming_it() {
+        let socket = Path::new("/w/nested/.git/fsmonitor--daemon.ipc");
+
+        let mut rift = Refusals::note();
+        rift.special_file(socket).unwrap();
+        assert_eq!(rift.report.special_files_left_out, 1);
+
+        let error = Refusals::fail().special_file(socket).unwrap_err();
+        assert!(matches!(&error, Error::UnsupportedEntry(path) if path == socket));
+    }
+
+    #[test]
     fn only_the_system_s_refusal_is_noted() {
         let mut rift = Refusals::note();
         for other in [libc::EACCES, libc::ENOSPC, libc::EIO] {
@@ -305,6 +327,7 @@ mod refusal_tests {
             CopyReport {
                 owners_not_kept: 0,
                 attributes_not_kept: 1,
+                special_files_left_out: 0,
             }
         );
     }
