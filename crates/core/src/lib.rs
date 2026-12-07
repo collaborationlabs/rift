@@ -247,9 +247,11 @@ impl CreateOptions {
         // An exact copy applies no patterns, so its filter is built empty and
         // the mode below falls out of the filter alone: the two never disagree.
         let default_excludes = self.default_excludes && self.copy_mode == CopyMode::Filtered;
-        let filter =
-            filter::CopyFilter::new(&self.exclude, &self.include, !self.git, default_excludes)?
-                .nested_git(self.nested_git);
+        let git = filter::GitEntries {
+            root: self.git,
+            nested: self.nested_git,
+        };
+        let filter = filter::CopyFilter::new(&self.exclude, &self.include, git, default_excludes)?;
         let copy_mode = if filter.can_exclude() {
             CopyMode::Filtered
         } else {

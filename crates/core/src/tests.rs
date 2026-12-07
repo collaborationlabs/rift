@@ -495,10 +495,11 @@ fn create_keeps_nested_git_by_default() {
     let child = manager
         .create_with_options(
             create_input(source.clone(), "child"),
-            create_options(CopyMode::Filtered, HookMode::Run).git(false),
+            create_options(CopyMode::Filtered, HookMode::Run),
         )
         .unwrap();
 
+    assert!(child.join(".git").is_dir());
     assert!(child.join("vendor/dep/.git").is_dir());
     assert!(child.join("modules/sub/.git").is_file());
 }

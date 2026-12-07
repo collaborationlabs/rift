@@ -1,4 +1,6 @@
 use super::{Refusals, Strategy, at, copy_owner};
+#[cfg(test)]
+use crate::filter::GitEntries;
 use crate::{CopyMode, CopyReport, Error, Result, filter::CopyFilter};
 use std::fs;
 use std::path::Path;
@@ -409,8 +411,13 @@ mod tests {
                 &source,
                 &destination,
                 CopyMode::Filtered,
-                &CopyFilter::new(&["fixtures".to_owned()], &["dist".to_owned()], false, true)
-                    .unwrap(),
+                &CopyFilter::new(
+                    &["fixtures".to_owned()],
+                    &["dist".to_owned()],
+                    GitEntries::ALL,
+                    true,
+                )
+                .unwrap(),
             )
             .unwrap();
 
@@ -680,7 +687,16 @@ mod tests {
                 &source,
                 &destination,
                 CopyMode::Filtered,
-                &CopyFilter::default().nested_git(false),
+                &CopyFilter::new(
+                    &[],
+                    &[],
+                    GitEntries {
+                        root: true,
+                        nested: false,
+                    },
+                    true,
+                )
+                .unwrap(),
             )
             .unwrap();
 
