@@ -180,6 +180,62 @@ fn production_supported_linux_filesystem_leaves_out_and_counts_a_fifo() {
     assert_rich_copy(&created.path);
 }
 
+#[test]
+fn production_supported_linux_filesystem_init_while_a_git_operation_is_in_progress() {
+    if !requires_supported_linux_filesystem_tests() {
+        return;
+    }
+    let temp = current_filesystem_temp();
+    let source = rich_git_workspace(temp.path());
+    let registry = temp.path().join("registry.sqlite");
+    let mut manager = Manager::open(&registry).unwrap();
+    // What a merge that stopped on a conflict leaves in the repository.
+    let merge_head = source.join(".git/MERGE_HEAD");
+    let head = git_output(&source, &["rev-parse", "HEAD"]);
+    fs::write(&merge_head, &head).unwrap();
+
+    if std::env::var_os("RIFT_REQUIRE_BTRFS_TESTS").is_some() {
+        // An ordinary btrfs directory is converted, which copies it, `.git`
+        // included: refused, with nothing written, until the merge is over.
+        assert!(matches!(
+            manager.init(&source),
+            Err(Error::UnsafeGit(message)) if message.contains("MERGE_HEAD")
+        ));
+        assert!(!source.join(".rift").exists());
+        assert!(!is_btrfs_subvolume(&source).unwrap());
+        assert_registry_empty(&manager);
+
+        fs::remove_file(&merge_head).unwrap();
+        assert_eq!(manager.init(&source).unwrap(), InitOutcome::Converted);
+        fs::write(&merge_head, &head).unwrap();
+    } else {
+        // Registering in place copies nothing, so the merge is no reason to
+        // refuse it.
+        assert_eq!(manager.init(&source).unwrap(), InitOutcome::Registered);
+    }
+    // A workspace registered before is found as it was while a merge stands:
+    // on btrfs it is a subvolume by now, and nothing is converted.
+    assert_eq!(
+        manager.init(&source).unwrap(),
+        InitOutcome::AlreadyInitialized
+    );
+    assert!(source.join(".rift").exists());
+    assert_btrfs_subvolume_if_required(&source);
+
+    // A rift that leaves `.git` out is made of it while the merge stands.
+    let child = manager
+        .create_with_options(
+            Create::new(&source).with_name(Some("mid-merge".into())),
+            CreateOptions::default().git(false),
+        )
+        .unwrap();
+    assert!(!child.join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(child.join("untracked.txt")).unwrap(),
+        "new"
+    );
+}
+
 fn requires_supported_linux_filesystem_tests() -> bool {
     ["RIFT_REQUIRE_BTRFS_TESTS", "RIFT_REQUIRE_REFLINK_TESTS"]
         .into_iter()
