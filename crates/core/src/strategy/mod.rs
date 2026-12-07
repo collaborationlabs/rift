@@ -201,9 +201,17 @@ impl Refusals {
     /// may not open, a folder it may not list or enter) was noted, the entry left out of the rift
     /// and named by `relative`, its path from the copy's source. A conversion, which replaces the
     /// source, notes none: the caller fails on the error.
+    ///
+    /// An entry of the root's own `.git` is never noted: a copy missing part of git's data (a pack,
+    /// the index) is a broken repository, so the copy fails naming it.
     pub(crate) fn unreadable(&mut self, error: &std::io::Error, relative: &Path) -> bool {
-        let noted =
-            self.keep_going && matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM));
+        let in_root_git = relative
+            .components()
+            .next()
+            .is_some_and(|component| component.as_os_str() == ".git");
+        let noted = self.keep_going
+            && !in_root_git
+            && matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM));
         if noted {
             self.report.unreadable_left_out.push(relative.to_path_buf());
         }
@@ -264,24 +272,132 @@ pub(crate) fn copy_owner(
     Ok(())
 }
 
-/// Names a failed file operation by what it was doing and the source entry it was copying.
+/// Whether this account may list a folder and enter it, as the system judges it for the ids
+/// `open` uses (modes and access lists alike): a folder whose listing works but whose entries
+/// cannot be reached (mode 644) is refused here, before its copy is made.
 #[cfg(unix)]
-/// Whether this account may list a folder and enter it, as the system judges it (modes and access
-/// lists alike): a folder whose listing works but whose entries cannot be reached (mode 644) is
-/// refused here, before its copy is made.
-#[cfg(unix)]
-pub(crate) fn readable_directory(path: &Path) -> std::io::Result<()> {
+fn readable_directory(path: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     // SAFETY: `name` is a null-terminated C string that lives for the call.
-    if unsafe { libc::access(name.as_ptr(), libc::R_OK | libc::X_OK) } == 0 {
+    let answer = unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            libc::R_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    };
+    if answer == 0 {
         Ok(())
     } else {
         Err(std::io::Error::last_os_error())
     }
 }
 
+/// One step of a copy's walk over what the copying account may read.
+#[cfg(unix)]
+pub(crate) enum Step {
+    /// An entry to copy, its path from the copy's source, and its own (not followed) metadata.
+    Entry {
+        entry: walkdir::DirEntry,
+        relative: std::path::PathBuf,
+        metadata: fs::Metadata,
+    },
+    /// A folder whose listing the system refused after its copy was made (macOS's privacy
+    /// protection answers only at the listing): the copy's folder for it is to go, empty.
+    FolderRefused(std::path::PathBuf),
+}
+
+/// The walk every per-entry copy makes: what the filter keeps, without what the system refuses
+/// to let this account read, each refusal noted by `refusals` (a rift) or ending the walk with
+/// the error (a conversion). A folder is judged before it is entered, so nothing under one this
+/// account may not list or enter is ever reached.
+#[cfg(unix)]
+pub(crate) struct ReadableWalk<'a, P> {
+    from: &'a Path,
+    walk: walkdir::FilterEntry<walkdir::IntoIter, P>,
+}
+
+#[cfg(unix)]
+pub(crate) fn readable_walk<'a>(
+    from: &'a Path,
+    filter: Option<&'a CopyFilter>,
+) -> ReadableWalk<'a, impl FnMut(&walkdir::DirEntry) -> bool + 'a> {
+    ReadableWalk {
+        from,
+        walk: walkdir::WalkDir::new(from)
+            .min_depth(1)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(move |entry| {
+                filter.is_none_or(|filter| !filter.excludes_entry(from, entry))
+            }),
+    }
+}
+
+#[cfg(unix)]
+impl<P: FnMut(&walkdir::DirEntry) -> bool> ReadableWalk<'_, P> {
+    fn relative(&self, path: &Path) -> Result<std::path::PathBuf> {
+        path.strip_prefix(self.from)
+            .map(Path::to_path_buf)
+            .map_err(|error| Error::Path(error.to_string()))
+    }
+
+    pub(crate) fn next(&mut self, refusals: &mut Refusals) -> Option<Result<Step>> {
+        loop {
+            let entry = match self.walk.next()? {
+                Ok(entry) => entry,
+                Err(error) => {
+                    if let (Some(path), Some(cause)) = (error.path(), error.io_error())
+                        && path != self.from
+                    {
+                        let relative = match self.relative(path) {
+                            Ok(relative) => relative,
+                            Err(error) => return Some(Err(error)),
+                        };
+                        if refusals.unreadable(cause, &relative) {
+                            return Some(Ok(Step::FolderRefused(relative)));
+                        }
+                    }
+                    return Some(Err(error.into()));
+                }
+            };
+            let relative = match self.relative(entry.path()) {
+                Ok(relative) => relative,
+                Err(error) => return Some(Err(error)),
+            };
+            let metadata = match fs::symlink_metadata(entry.path()) {
+                Ok(metadata) => metadata,
+                Err(cause) if refusals.unreadable(&cause, &relative) => {
+                    if entry.file_type().is_dir() {
+                        self.walk.skip_current_dir();
+                    }
+                    continue;
+                }
+                Err(cause) => return Some(Err(at("reading", entry.path())(cause))),
+            };
+            if metadata.is_dir()
+                && let Err(cause) = readable_directory(entry.path())
+            {
+                if refusals.unreadable(&cause, &relative) {
+                    self.walk.skip_current_dir();
+                    continue;
+                }
+                return Some(Err(at("reading", entry.path())(cause)));
+            }
+            return Some(Ok(Step::Entry {
+                entry,
+                relative,
+                metadata,
+            }));
+        }
+    }
+}
+
+/// Names a failed file operation by what it was doing and the source entry it was copying.
+#[cfg(unix)]
 pub(crate) fn at(operation: &'static str, path: &Path) -> impl Fn(std::io::Error) -> Error {
     move |source| Error::Fs {
         operation,
@@ -364,6 +480,11 @@ mod refusal_tests {
                 std::path::PathBuf::from("Documents")
             ]
         );
+
+        // git's own data at the root: a copy missing it is a broken repository
+        assert!(!rift.unreadable(&refused, Path::new(".git/objects/pack/pack-1.pack")));
+        assert!(rift.unreadable(&refused, Path::new("vendor/.git/index")));
+        assert_eq!(rift.report.unreadable_left_out.len(), 3);
 
         assert!(!Refusals::fail().unreadable(&refused, Path::new("secret.key")));
     }

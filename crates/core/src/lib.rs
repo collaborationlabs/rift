@@ -103,8 +103,9 @@ pub struct CopyReport {
     pub special_files_left_out: usize,
     /// Entries the copy left out because the system refused to let this account read them (EACCES
     /// or EPERM): a file it may not open, a folder it may not list or enter (with everything in
-    /// it). Each is named by its path relative to the copy's source, so a caller can leave exactly
-    /// those entries alone.
+    /// it). Each is named by its path relative to the workspace copied (the registered workspace
+    /// that holds `from`, not `from` itself), so a caller can leave exactly those entries alone.
+    /// An entry of the root's own `.git` is never left out: the copy fails on it.
     pub unreadable_left_out: Vec<PathBuf>,
 }
 

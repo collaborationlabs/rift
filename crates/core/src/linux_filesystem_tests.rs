@@ -113,8 +113,51 @@ fn production_unsupported_linux_filesystem_rejects_management() {
     assert_registry_empty(&manager);
 }
 
-// A copy that fails part-way is cleaned up: `partial_copy_failure_removes_child_and_registry_row`
-// in `tests.rs` covers it with a strategy that fails; no entry kind fails a real copy any more.
+#[test]
+fn production_supported_linux_filesystem_cleans_partial_copy_failure() {
+    if !requires_supported_linux_filesystem_tests() {
+        return;
+    }
+    // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root may read any file, so nothing fails the copy");
+        return;
+    }
+    let temp = current_filesystem_temp();
+    let source = rich_git_workspace(temp.path());
+    let registry = temp.path().join("registry.sqlite");
+    let mut manager = Manager::open(&registry).unwrap();
+    manager.init(&source).unwrap();
+    assert_only_registered_path(&manager, &source);
+
+    // git's own data is never left out: an unreadable pack fails the copy part-way
+    let pack = source.join(".git/objects/pack/pack-unreadable.pack");
+    fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    fs::write(&pack, "pack").unwrap();
+    fs::set_permissions(&pack, fs::Permissions::from_mode(0o000)).unwrap();
+    let storage = temp.path().join(".rifts/source");
+    let expected = storage.join("unreadable-pack");
+
+    let error = manager
+        .create(Create {
+            from: source.clone(),
+            name: Some("unreadable-pack".into()),
+            into: None,
+        })
+        .unwrap_err();
+    fs::set_permissions(&pack, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(
+        matches!(&error, Error::Fs { path, .. } if *path == pack),
+        "{error}"
+    );
+    assert!(source.join(".rift").exists());
+    assert!(!expected.exists());
+    assert!(manager.list(&source).unwrap().is_empty());
+    assert_only_registered_path(&manager, &source);
+    assert_reflink_probe_cleaned_up(&storage);
+}
+
 #[test]
 fn production_supported_linux_filesystem_leaves_out_and_names_what_it_may_not_read() {
     if !requires_supported_linux_filesystem_tests() {
@@ -321,6 +364,20 @@ fn assert_reflink_probe_cleaned_up(path: &Path) {
 
 fn assert_registry_empty(manager: &Manager) {
     assert!(manager.registry.active_paths().unwrap().is_empty());
+    assert!(manager.registry.trashed_paths().unwrap().is_empty());
+}
+
+fn assert_only_registered_path(manager: &Manager, path: &Path) {
+    assert_eq!(
+        manager
+            .registry
+            .active_paths()
+            .unwrap()
+            .into_iter()
+            .map(|record| record.path)
+            .collect::<Vec<_>>(),
+        vec![path.to_path_buf()]
+    );
     assert!(manager.registry.trashed_paths().unwrap().is_empty());
 }
 

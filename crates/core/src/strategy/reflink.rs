@@ -2,7 +2,6 @@ use super::{Refusals, Strategy, StrategyInit, at, copy_owner};
 use crate::{CopyMode, CopyReport, Error, InitProgress, Result, filter::CopyFilter};
 use std::fs;
 use std::path::Path;
-use walkdir::WalkDir;
 
 pub(super) struct LinuxReflinkStrategy;
 
@@ -98,61 +97,26 @@ fn import_directory_linux_with_filter(
 
     let mut hard_links = HashMap::new();
     let mut directories: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    let relative_to_source = |path: &Path| {
-        path.strip_prefix(from)
-            .map(Path::to_path_buf)
-            .map_err(|error| Error::Path(error.to_string()))
-    };
-    let mut walk = WalkDir::new(from)
-        .min_depth(1)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| filter.map_or(true, |filter| !filter.excludes_entry(from, entry)));
+    let mut walk = super::readable_walk(from, filter);
     let mut entries = 0;
-    while let Some(entry) = walk.next() {
+    while let Some(step) = walk.next(refusals) {
         entries += 1;
-        let entry = match entry {
-            Ok(entry) => entry,
-            // A folder whose listing the system refused after it was judged readable: its copy,
-            // made empty, goes.
-            Err(error) => {
-                let refused = match (error.path(), error.io_error()) {
-                    (Some(path), Some(cause)) if path != from => {
-                        refusals.unreadable(cause, &relative_to_source(path)?)
-                    }
-                    _ => false,
-                };
-                if !refused {
-                    return Err(error.into());
-                }
-                let path = error.path().expect("a refused listing names its folder");
-                let _ = fs::remove_dir(to.join(relative_to_source(path)?));
-                directories.retain(|(source, _)| source != path);
+        let (entry, relative, metadata) = match step? {
+            super::Step::Entry {
+                entry,
+                relative,
+                metadata,
+            } => (entry, relative, metadata),
+            super::Step::FolderRefused(relative) => {
+                let _ = fs::remove_dir(to.join(&relative));
+                directories.retain(|(source, _)| *source != from.join(&relative));
                 continue;
             }
         };
         let source = entry.path();
-        let relative = relative_to_source(source)?;
         let destination = to.join(&relative);
-        let metadata = match fs::symlink_metadata(source) {
-            Ok(metadata) => metadata,
-            Err(cause) if refusals.unreadable(&cause, &relative) => {
-                if entry.file_type().is_dir() {
-                    walk.skip_current_dir();
-                }
-                continue;
-            }
-            Err(cause) => return Err(at("reading", source)(cause)),
-        };
         let file_type = metadata.file_type();
         if file_type.is_dir() {
-            if let Err(cause) = super::readable_directory(source) {
-                if refusals.unreadable(&cause, &relative) {
-                    walk.skip_current_dir();
-                    continue;
-                }
-                return Err(at("reading", source)(cause));
-            }
             fs::create_dir(&destination).map_err(at("making the folder for", source))?;
             directories.push((source.to_path_buf(), destination));
         } else if file_type.is_file() {
@@ -161,14 +125,15 @@ fn import_directory_linux_with_filter(
             if let Some(existing) = hard_links.get(&key) {
                 fs::hard_link(existing, &destination).map_err(at("linking the copy of", source))?;
             } else {
-                // only a refusal to open the source leaves the file out; one at the destination
-                // still fails the copy
+                // only a refusal to open the source leaves the file out (`reading`); one at the
+                // destination (`making the copy of`) still fails the copy
                 match reflink_file_linux(source, &destination) {
                     Ok(()) => {}
-                    Err(error @ Error::Fs { .. }) => match fs::File::open(source) {
-                        Err(cause) if refusals.unreadable(&cause, &relative) => continue,
-                        _ => return Err(error),
-                    },
+                    Err(Error::Fs {
+                        operation: "reading",
+                        source: cause,
+                        ..
+                    }) if refusals.unreadable(&cause, &relative) => continue,
                     Err(error) => return Err(error),
                 }
                 if metadata.nlink() > 1 {
