@@ -27,6 +27,8 @@ export interface Created {
   attributesNotKept: number
   /** Sockets, FIFOs and device files left out of the copy (git's file-system monitor keeps a socket in a repository's `.git`). */
   specialFilesLeftOut: number
+  /** Entries the system would not let this account read (a file it may not open, a folder it may not list or enter), left out whole: their paths relative to the copy's source. */
+  unreadableLeftOut: string[]
 }
 
 export interface RemoveOptions extends AtOptions {

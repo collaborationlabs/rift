@@ -197,6 +197,19 @@ impl Refusals {
         Ok(())
     }
 
+    /// Whether the system's refusal to let this account read an entry (EACCES or EPERM: a file it
+    /// may not open, a folder it may not list or enter) was noted, the entry left out of the rift
+    /// and named by `relative`, its path from the copy's source. A conversion, which replaces the
+    /// source, notes none: the caller fails on the error.
+    pub(crate) fn unreadable(&mut self, error: &std::io::Error, relative: &Path) -> bool {
+        let noted =
+            self.keep_going && matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM));
+        if noted {
+            self.report.unreadable_left_out.push(relative.to_path_buf());
+        }
+        noted
+    }
+
     /// Whether a refusal to set an extended attribute on a copy was noted, the copy going without.
     pub(crate) fn attribute(&mut self, error: &std::io::Error) -> bool {
         let noted = self.noted(error);
@@ -253,6 +266,22 @@ pub(crate) fn copy_owner(
 
 /// Names a failed file operation by what it was doing and the source entry it was copying.
 #[cfg(unix)]
+/// Whether this account may list a folder and enter it, as the system judges it (modes and access
+/// lists alike): a folder whose listing works but whose entries cannot be reached (mode 644) is
+/// refused here, before its copy is made.
+#[cfg(unix)]
+pub(crate) fn readable_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    // SAFETY: `name` is a null-terminated C string that lives for the call.
+    if unsafe { libc::access(name.as_ptr(), libc::R_OK | libc::X_OK) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 pub(crate) fn at(operation: &'static str, path: &Path) -> impl Fn(std::io::Error) -> Error {
     move |source| Error::Fs {
         operation,
@@ -315,6 +344,31 @@ mod refusal_tests {
     }
 
     #[test]
+    fn a_rift_names_what_it_may_not_read_and_a_conversion_does_not() {
+        let refused = std::io::Error::from_raw_os_error(libc::EACCES);
+        let protected = std::io::Error::from_raw_os_error(libc::EPERM);
+
+        let mut rift = Refusals::note();
+        assert!(rift.unreadable(&refused, Path::new("secret.key")));
+        assert!(rift.unreadable(&protected, Path::new("Documents")));
+        for other in [libc::EIO, libc::ENOSPC, libc::ENOENT] {
+            assert!(!rift.unreadable(
+                &std::io::Error::from_raw_os_error(other),
+                Path::new("other")
+            ));
+        }
+        assert_eq!(
+            rift.report.unreadable_left_out,
+            [
+                std::path::PathBuf::from("secret.key"),
+                std::path::PathBuf::from("Documents")
+            ]
+        );
+
+        assert!(!Refusals::fail().unreadable(&refused, Path::new("secret.key")));
+    }
+
+    #[test]
     fn only_the_system_s_refusal_is_noted() {
         let mut rift = Refusals::note();
         for other in [libc::EACCES, libc::ENOSPC, libc::EIO] {
@@ -329,6 +383,7 @@ mod refusal_tests {
                 owners_not_kept: 0,
                 attributes_not_kept: 1,
                 special_files_left_out: 0,
+                unreadable_left_out: Vec::new(),
             }
         );
     }

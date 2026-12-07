@@ -1474,6 +1474,7 @@ impl Strategy for ReportingStrategy {
             owners_not_kept: 2,
             attributes_not_kept: 1,
             special_files_left_out: 3,
+            unreadable_left_out: vec![PathBuf::from("secret.key")],
         })
     }
 }
@@ -1504,6 +1505,7 @@ fn create_answers_with_what_the_copy_could_not_carry_over() {
             owners_not_kept: 2,
             attributes_not_kept: 1,
             special_files_left_out: 3,
+            unreadable_left_out: vec![PathBuf::from("secret.key")],
         }
     );
 }

@@ -113,14 +113,16 @@ fn production_unsupported_linux_filesystem_rejects_management() {
     assert_registry_empty(&manager);
 }
 
+// A copy that fails part-way is cleaned up: `partial_copy_failure_removes_child_and_registry_row`
+// in `tests.rs` covers it with a strategy that fails; no entry kind fails a real copy any more.
 #[test]
-fn production_supported_linux_filesystem_cleans_partial_copy_failure() {
+fn production_supported_linux_filesystem_leaves_out_and_names_what_it_may_not_read() {
     if !requires_supported_linux_filesystem_tests() {
         return;
     }
     // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
     if unsafe { libc::geteuid() } == 0 {
-        eprintln!("skipped: root may read any file, so nothing fails the copy");
+        eprintln!("skipped: root may read any file");
         return;
     }
     let temp = current_filesystem_temp();
@@ -128,32 +130,41 @@ fn production_supported_linux_filesystem_cleans_partial_copy_failure() {
     let registry = temp.path().join("registry.sqlite");
     let mut manager = Manager::open(&registry).unwrap();
     manager.init(&source).unwrap();
-    assert_only_registered_path(&manager, &source);
 
     let unreadable = source.join("unreadable.txt");
     fs::write(&unreadable, "secret").unwrap();
+    let locked = source.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("inside.txt"), "inside").unwrap();
+    let listed = source.join("listed");
+    fs::create_dir(&listed).unwrap();
+    fs::write(listed.join("inside.txt"), "inside").unwrap();
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
-    let storage = temp.path().join(".rifts/source");
-    let expected = storage.join("unreadable-entry");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&listed, fs::Permissions::from_mode(0o644)).unwrap();
 
-    let error = manager
-        .create(Create {
-            from: source.clone(),
-            name: Some("unreadable-entry".into()),
-            into: None,
-        })
-        .unwrap_err();
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
-
-    assert!(
-        matches!(&error, Error::Fs { path, .. } if *path == unreadable),
-        "{error}"
+    let created = manager.create_reporting(
+        Create::new(&source).with_name(Some("unreadable-entries".into())),
+        CreateOptions::default(),
     );
-    assert!(source.join(".rift").exists());
-    assert!(!expected.exists());
-    assert!(manager.list(&source).unwrap().is_empty());
-    assert_only_registered_path(&manager, &source);
-    assert_reflink_probe_cleaned_up(&storage);
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&listed, fs::Permissions::from_mode(0o755)).unwrap();
+    let created = created.unwrap();
+
+    let mut left_out = created.report.unreadable_left_out.clone();
+    left_out.sort();
+    assert_eq!(
+        left_out,
+        ["listed", "locked", "unreadable.txt"].map(PathBuf::from)
+    );
+    for gone in ["listed", "locked", "unreadable.txt"] {
+        assert!(
+            fs::symlink_metadata(created.path.join(gone)).is_err(),
+            "{gone} was copied"
+        );
+    }
+    assert_rich_copy(&created.path);
 }
 
 #[test]
@@ -310,20 +321,6 @@ fn assert_reflink_probe_cleaned_up(path: &Path) {
 
 fn assert_registry_empty(manager: &Manager) {
     assert!(manager.registry.active_paths().unwrap().is_empty());
-    assert!(manager.registry.trashed_paths().unwrap().is_empty());
-}
-
-fn assert_only_registered_path(manager: &Manager, path: &Path) {
-    assert_eq!(
-        manager
-            .registry
-            .active_paths()
-            .unwrap()
-            .into_iter()
-            .map(|record| record.path)
-            .collect::<Vec<_>>(),
-        vec![path.to_path_buf()]
-    );
     assert!(manager.registry.trashed_paths().unwrap().is_empty());
 }
 

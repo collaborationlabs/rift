@@ -61,6 +61,7 @@ struct CreatedValue {
     owners_not_kept: usize,
     attributes_not_kept: usize,
     special_files_left_out: usize,
+    unreadable_left_out: Vec<PathBuf>,
 }
 
 impl From<Created> for CreatedValue {
@@ -70,6 +71,7 @@ impl From<Created> for CreatedValue {
             owners_not_kept: created.report.owners_not_kept,
             attributes_not_kept: created.report.attributes_not_kept,
             special_files_left_out: created.report.special_files_left_out,
+            unreadable_left_out: created.report.unreadable_left_out,
         }
     }
 }
@@ -532,6 +534,7 @@ mod tests {
                 owners_not_kept: 2,
                 attributes_not_kept: 1,
                 special_files_left_out: 3,
+                unreadable_left_out: vec![PathBuf::from("secret.key"), PathBuf::from("locked")],
             }),
         })
         .unwrap();
@@ -541,7 +544,8 @@ mod tests {
                 "path": "/tmp/child",
                 "ownersNotKept": 2,
                 "attributesNotKept": 1,
-                "specialFilesLeftOut": 3
+                "specialFilesLeftOut": 3,
+                "unreadableLeftOut": ["secret.key", "locked"]
             })
         );
     }
