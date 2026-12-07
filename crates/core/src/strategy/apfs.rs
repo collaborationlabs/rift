@@ -670,6 +670,31 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_git_left_out_takes_git_s_monitor_socket_with_it() {
+        let temp = TempDir::new().unwrap();
+        let (source, _listener) = workspace_with_special_files(temp.path());
+        let destination = temp.path().join("destination");
+
+        let report = ApfsStrategy
+            .copy_directory(
+                &source,
+                &destination,
+                CopyMode::Filtered,
+                &CopyFilter::default().nested_git(false),
+            )
+            .unwrap();
+
+        // the FIFO beside the source is still left out by kind; the socket goes with its `.git`
+        assert_eq!(report.special_files_left_out, 1);
+        assert!(fs::symlink_metadata(destination.join("nested/.git")).is_err());
+        assert!(destination.join("nested").is_dir());
+        assert_eq!(
+            fs::read_to_string(destination.join("file.txt")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
     fn a_whole_tree_clone_keeps_sockets_and_fifos_as_the_system_clones_them() {
         let temp = TempDir::new().unwrap();
         let (source, _listener) = workspace_with_special_files(temp.path());

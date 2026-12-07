@@ -311,6 +311,10 @@ fn copy_plan_promotes_a_filter_that_excludes_nothing_to_an_exact_copy() {
     );
     assert_eq!(mode(without_defaults().git(false)), CopyMode::Filtered);
     assert_eq!(
+        mode(without_defaults().nested_git(false)),
+        CopyMode::Filtered
+    );
+    assert_eq!(
         mode(CreateOptions::default().copy_mode(CopyMode::All)),
         CopyMode::All
     );
@@ -421,6 +425,98 @@ fn create_no_git_strips_git_from_a_normal_repository() {
 
     assert!(!child.join(".git").exists());
     assert_eq!(fs::read_to_string(child.join("file.txt")).unwrap(), "hello");
+}
+
+// A vendored repository (its `.git` a directory) and a submodule-like checkout (its `.git` a
+// pointer file) inside a repository.
+fn source_with_nested_repositories(temp: &TempDir) -> PathBuf {
+    let source = source(temp);
+    run(&source, &["init", "-q"]);
+    let vendored = source.join("vendor/dep");
+    fs::create_dir_all(&vendored).unwrap();
+    run(&vendored, &["init", "-q"]);
+    fs::write(vendored.join("lib.txt"), "lib").unwrap();
+    fs::create_dir_all(source.join("modules/sub")).unwrap();
+    fs::write(
+        source.join("modules/sub/.git"),
+        "gitdir: ../../.git/modules/sub\n",
+    )
+    .unwrap();
+    fs::write(source.join("modules/sub/sub.txt"), "sub").unwrap();
+    source
+}
+
+#[test]
+fn create_no_nested_git_leaves_out_nested_git_and_keeps_the_root_s() {
+    let temp = TempDir::new().unwrap();
+    let source = source_with_nested_repositories(&temp);
+    let mut manager = manager(&temp);
+    manager.init(&source).unwrap();
+
+    let child = manager
+        .create_with_options(
+            create_input(source.clone(), "child"),
+            create_options(CopyMode::Filtered, HookMode::Run).nested_git(false),
+        )
+        .unwrap();
+
+    assert!(child.join(".git").is_dir());
+    assert!(!child.join("vendor/dep/.git").exists());
+    assert!(!child.join("modules/sub/.git").exists());
+    assert_eq!(
+        fs::read_to_string(child.join("vendor/dep/lib.txt")).unwrap(),
+        "lib"
+    );
+    assert_eq!(
+        fs::read_to_string(child.join("modules/sub/sub.txt")).unwrap(),
+        "sub"
+    );
+
+    let plain = manager
+        .create_with_options(
+            create_input(source.clone(), "plain"),
+            create_options(CopyMode::Filtered, HookMode::Run)
+                .git(false)
+                .nested_git(false),
+        )
+        .unwrap();
+    assert!(!plain.join(".git").exists());
+    assert!(!plain.join("vendor/dep/.git").exists());
+    assert_eq!(fs::read_to_string(plain.join("file.txt")).unwrap(), "hello");
+}
+
+#[test]
+fn create_keeps_nested_git_by_default() {
+    let temp = TempDir::new().unwrap();
+    let source = source_with_nested_repositories(&temp);
+    let mut manager = manager(&temp);
+    manager.init(&source).unwrap();
+
+    let child = manager
+        .create_with_options(
+            create_input(source.clone(), "child"),
+            create_options(CopyMode::Filtered, HookMode::Run).git(false),
+        )
+        .unwrap();
+
+    assert!(child.join("vendor/dep/.git").is_dir());
+    assert!(child.join("modules/sub/.git").is_file());
+}
+
+#[test]
+fn create_rejects_no_nested_git_combined_with_copy_all() {
+    let temp = TempDir::new().unwrap();
+    let source = source(&temp);
+    let mut manager = manager(&temp);
+    manager.init(&source).unwrap();
+
+    assert!(matches!(
+        manager.create_with_options(
+            create_input(source.clone(), "child"),
+            create_options(CopyMode::All, HookMode::Run).nested_git(false),
+        ),
+        Err(Error::InvalidOptions(_))
+    ));
 }
 
 #[test]

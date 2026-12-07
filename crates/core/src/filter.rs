@@ -38,6 +38,7 @@ const DEFAULT_EXCLUDES: &[&str] = &[
 pub(crate) struct CopyFilter {
     matcher: Gitignore,
     no_git: bool,
+    no_nested_git: bool,
 }
 
 impl Default for CopyFilter {
@@ -79,15 +80,27 @@ impl CopyFilter {
         let matcher = builder
             .build()
             .map_err(|error| Error::InvalidFilter(error.to_string()))?;
-        Ok(Self { matcher, no_git })
+        Ok(Self {
+            matcher,
+            no_git,
+            no_nested_git: false,
+        })
+    }
+
+    /// Whether `.git` entries below the copy root are copied: a nested
+    /// repository's `.git` directory, a submodule's `.git` pointer file, and
+    /// everything under them. Kept by default; see [`Self::excludes`].
+    pub(crate) fn nested_git(mut self, kept: bool) -> Self {
+        self.no_nested_git = !kept;
+        self
     }
 
     /// Whether the filter can drop any entry at all: a built-in or user
-    /// exclude pattern is present, or `no_git` is set. `include` negations
+    /// exclude pattern is present, or `no_git` or `no_nested_git` is set. `include` negations
     /// only ever re-include, so a filter made of nothing but negations keeps
     /// every entry and reports `false`.
     pub(crate) fn can_exclude(&self) -> bool {
-        self.no_git || self.matcher.num_ignores() > 0
+        self.no_git || self.no_nested_git || self.matcher.num_ignores() > 0
     }
 
     /// Whether the entry at `path` (relative to the copy root) is left out of
@@ -96,16 +109,20 @@ impl CopyFilter {
     /// match on its own and its ancestors are already known to be included.
     ///
     /// Git's own data is never subject to the patterns: anything at or under
-    /// a `.git` entry is kept, with one exception — `no_git` drops the copy
-    /// root's own `.git` (directory or worktree pointer file). Nested `.git`
-    /// entries such as submodules or vendored repositories are ordinary
-    /// content and are kept either way.
+    /// a `.git` entry is kept, with two exceptions that are rules, not
+    /// patterns, so no `include` undoes them. `no_git` drops the copy root's
+    /// own `.git` (directory or worktree pointer file). `no_nested_git` drops
+    /// every `.git` below the copy root and everything under it: a vendored
+    /// repository's `.git` directory and a submodule's `.git` pointer file
+    /// alike, the root's own `.git` untouched.
     pub(crate) fn excludes(&self, path: &Path, is_dir: bool) -> bool {
-        if path
-            .components()
-            .any(|component| component.as_os_str() == ".git")
-        {
+        let mut components = path.components().map(|component| component.as_os_str());
+        let in_root_git = components.next() == Some(std::ffi::OsStr::new(".git"));
+        if in_root_git {
             return self.no_git && path == Path::new(".git");
+        }
+        if components.any(|component| component == ".git") {
+            return self.no_nested_git;
         }
         matches!(self.matcher.matched(path, is_dir), Match::Ignore(_))
     }
@@ -282,6 +299,37 @@ mod tests {
         assert!(filter.excludes(Path::new(".git"), false));
         assert!(!filter.excludes(Path::new("vendor/dep/.git"), true));
         assert!(!filter.excludes(Path::new(".gitignore"), false));
+    }
+
+    #[test]
+    fn no_nested_git_drops_every_git_below_the_root_and_keeps_the_root_s() {
+        // `--include` cannot undo it, and a pointer file goes as a directory does.
+        let filter = build(&[], &["vendor/dep/.git", ".git"], false).nested_git(false);
+
+        assert!(filter.can_exclude());
+        assert!(filter.excludes(Path::new("vendor/dep/.git"), true));
+        assert!(filter.excludes(Path::new("vendor/dep/.git/HEAD"), false));
+        assert!(filter.excludes(Path::new("modules/sub/.git"), false));
+        assert!(filter.excludes(Path::new("a/b/c/.git"), true));
+        assert!(!filter.excludes(Path::new(".git"), true));
+        assert!(!filter.excludes(Path::new(".git/modules/sub/HEAD"), false));
+        assert!(!filter.excludes(Path::new("vendor/dep/file.txt"), false));
+        assert!(!filter.excludes(Path::new("vendor/dep/.gitignore"), false));
+        assert!(!filter.excludes(Path::new("vendor/dep/.github"), true));
+        assert!(filter.excludes_path_or_ancestor(Path::new("vendor/dep/.git/objects/ab")));
+
+        let both = build_without_defaults(&[], &[], true).nested_git(false);
+        assert!(both.excludes(Path::new(".git"), true));
+        assert!(both.excludes(Path::new("vendor/dep/.git"), true));
+    }
+
+    #[test]
+    fn nested_git_is_kept_unless_asked() {
+        let filter = build_without_defaults(&[], &[], false);
+
+        assert!(!filter.can_exclude());
+        assert!(!filter.excludes(Path::new("vendor/dep/.git"), true));
+        assert!(!filter.excludes(Path::new("vendor/dep/.git/HEAD"), false));
     }
 
     #[test]

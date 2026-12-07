@@ -15,6 +15,8 @@ export interface CreateOptions extends Options {
   exclude?: string[]
   include?: string[]
   git?: boolean
+  /** Whether `.git` entries below the copy's root are copied (a nested repository's, a submodule's pointer file). Default true. */
+  nestedGit?: boolean
   defaultExcludes?: boolean
 }
 
