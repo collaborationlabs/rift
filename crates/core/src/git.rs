@@ -41,19 +41,21 @@ pub(crate) fn repository_exclude_file(path: &Path) -> PathBuf {
 /// Classifies `path` as a plain directory, a repository, or a linked
 /// worktree, resolving the worktree's shared repository directory. A `.git`
 /// pointer that names a missing Git directory, or one without `commondir`,
-/// is refused. Use this when the copy leaves `.git` out (`git: false`):
-/// nothing under it is copied, so an in-progress Git operation cannot be
-/// captured half-way and a lock briefly held by another Git process must not
-/// fail the copy. [`check_source`] adds that refusal for copies that carry
-/// `.git`.
+/// is refused. Use this when nothing under `.git` is copied: a copy that
+/// leaves `.git` out (`git: false`), and an `init` that registers the
+/// workspace where it is. An in-progress Git operation cannot be captured
+/// half-way then, and a lock briefly held by another Git process must not
+/// fail it. [`check_source`] adds that refusal for what carries `.git`: a
+/// copy with it, and an `init` that converts the workspace.
 pub(crate) fn classify_source(path: &Path) -> Result<Source> {
     Ok(classify(path)?.0)
 }
 
 /// [`classify_source`], refusing the source while a Git operation is in
 /// progress — a merge, cherry-pick, revert, bisect, or rebase, or a held
-/// `index.lock`/`HEAD.lock` — since a copy that carries `.git` would capture
-/// that state half-way.
+/// `index.lock`/`HEAD.lock` — since a copy that carries `.git` (a create
+/// with it, an `init` that converts the workspace) would capture that state
+/// half-way.
 pub(crate) fn check_source(path: &Path) -> Result<Source> {
     let (source, git_dir) = classify(path)?;
     if let Some(git_dir) = git_dir {
