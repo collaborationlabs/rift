@@ -20,6 +20,13 @@ impl Strategy for LinuxStrategy {
         }
     }
 
+    fn init_converts(&self, path: &Path) -> Result<bool> {
+        match filesystem(path)? {
+            Filesystem::Btrfs => BtrfsStrategy.init_converts(path),
+            Filesystem::Other => LinuxReflinkStrategy.init_converts(path),
+        }
+    }
+
     fn initialize_directory(
         &self,
         path: &Path,

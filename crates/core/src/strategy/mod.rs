@@ -22,6 +22,13 @@ pub(crate) trait Strategy {
         filter: &CopyFilter,
     ) -> Result<CopyReport>;
 
+    /// Whether `initialize_directory` would convert the directory at `path`:
+    /// a conversion copies the workspace, `.git` included, where a
+    /// registration copies nothing.
+    fn init_converts(&self, _path: &Path) -> Result<bool> {
+        Ok(false)
+    }
+
     fn initialize_directory(
         &self,
         _path: &Path,

@@ -23,6 +23,10 @@ impl Strategy for BtrfsStrategy {
         copy_directory_linux(from, to, mode, filter)
     }
 
+    fn init_converts(&self, path: &Path) -> Result<bool> {
+        Ok(is_btrfs_filesystem(path)? && !is_btrfs_subvolume(path)?)
+    }
+
     fn initialize_directory(
         &self,
         path: &Path,
