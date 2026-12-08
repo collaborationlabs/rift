@@ -460,7 +460,16 @@ impl Manager {
         mut progress: impl FnMut(InitProgress),
     ) -> Result<InitOutcome> {
         let at = existing_directory(at.as_ref())?;
-        let git = git::check_source(&at)?;
+        // Registering a workspace copies nothing: an in-progress Git operation
+        // cannot be captured half-way, and a lock another Git process holds
+        // must not fail it. Converting one copies the workspace, `.git`
+        // included, so a conversion refuses that state as a copy that carries
+        // `.git` does.
+        let git = if self.strategy.init_converts(&at)? {
+            git::check_source(&at)?
+        } else {
+            git::classify_source(&at)?
+        };
         if let Some(record) = self.registry.record_at(&at)? {
             if marker::read(&at)?.is_none() {
                 progress(InitProgress::RestoringMarker);

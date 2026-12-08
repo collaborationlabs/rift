@@ -215,6 +215,10 @@ Refuse creation from a Git repository when:
 - A merge, rebase, cherry-pick, revert, or bisect is in progress (for a linked worktree this state is checked in its own Git directory).
 - Git lock or inconsistent index state makes an exact safe copy unclear.
 
+The last two apply to a copy that carries `.git`: with `git: false` the copy holds no Git state, so the operation or lock in the source does not refuse it.
+
+`init` registers a repository in either of those states, because registering copies nothing: there is no half-finished operation to capture, and a lock another Git process holds for a moment must not fail it. An `init` that converts the workspace (btrfs: an ordinary directory into a subvolume) copies it, `.git` included, so it refuses those states before anything is written, as a `create` that carries `.git` does. A stale pointer and a submodule checkout are refused by `init` either way.
+
 The tool does not create branches, commit changes, or otherwise replace normal Git commands.
 
 ## Copy Strategies
