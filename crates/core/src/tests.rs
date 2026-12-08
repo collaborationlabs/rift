@@ -1,5 +1,5 @@
 use super::*;
-use crate::strategy::{FailureStrategy, Strategy, TestStrategy};
+use crate::strategy::{FailureStrategy, Strategy, StrategyInit, TestStrategy};
 use std::cell::Cell;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -1379,6 +1379,148 @@ fn unsafe_git_states_are_rejected_after_initialization() {
         } else {
             fs::remove_file(&marker).unwrap();
         }
+    }
+}
+
+/// The states of a Git directory that say an operation is in progress, or
+/// that another Git process holds a lock.
+const GIT_STATES_IN_PROGRESS: [&str; 8] = [
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+    "index.lock",
+    "HEAD.lock",
+];
+
+fn put_git_state(git_dir: &Path, state: &str) -> PathBuf {
+    let marker = git_dir.join(state);
+    if state.starts_with("rebase-") {
+        fs::create_dir(&marker).unwrap();
+    } else {
+        fs::write(&marker, "commit").unwrap();
+    }
+    marker
+}
+
+fn hides_marker(exclude: &Path) -> bool {
+    fs::read_to_string(exclude)
+        .map(|contents| contents.lines().any(|line| line == "/.rift"))
+        .unwrap_or(false)
+}
+
+#[test]
+fn init_registers_a_repository_whose_git_operation_is_in_progress() {
+    for state in GIT_STATES_IN_PROGRESS {
+        let temp = TempDir::new().unwrap();
+        let source = source(&temp);
+        run(&source, &["init", "-q"]);
+        put_git_state(&source.join(".git"), state);
+        let mut manager = manager(&temp);
+
+        // Registering copies nothing, so the state is no reason to refuse it.
+        assert_eq!(
+            manager.init(&source).unwrap(),
+            InitOutcome::Registered,
+            "{state}"
+        );
+        assert!(source.join(".rift").exists(), "{state}");
+        assert!(hides_marker(&source.join(".git/info/exclude")), "{state}");
+        // Nor is it one to refuse a workspace registered before: a process
+        // that starts again while the operation stands finds it as it was.
+        assert_eq!(
+            manager.init(&source).unwrap(),
+            InitOutcome::AlreadyInitialized,
+            "{state}"
+        );
+
+        // A rift that leaves `.git` out is made of it at once.
+        let child = manager
+            .create_with_options(
+                create_input(source.clone(), "child"),
+                create_options(CopyMode::Filtered, HookMode::Run).git(false),
+            )
+            .unwrap();
+        assert_eq!(fs::read_to_string(child.join("file.txt")).unwrap(), "hello");
+    }
+}
+
+#[test]
+fn init_registers_a_linked_worktree_whose_git_operation_is_in_progress() {
+    let temp = TempDir::new().unwrap();
+    let (main, linked) = linked_worktree(&temp);
+    // A linked worktree's state is in its private Git directory.
+    let private = main.join(".git/worktrees/app");
+    put_git_state(&private, "MERGE_HEAD");
+    put_git_state(&private, "index.lock");
+    let mut manager = manager(&temp);
+
+    assert_eq!(manager.init(&linked).unwrap(), InitOutcome::Registered);
+    assert!(linked.join(".rift").exists());
+    assert!(hides_marker(&main.join(".git/info/exclude")));
+}
+
+// An `init` that converts the workspace, as btrfs's does for a directory that
+// is not a subvolume: the conversion copies the workspace, `.git` included.
+struct ConvertingStrategy;
+
+impl Strategy for ConvertingStrategy {
+    fn copy_directory(
+        &self,
+        from: &Path,
+        to: &Path,
+        mode: CopyMode,
+        filter: &crate::filter::CopyFilter,
+    ) -> Result<CopyReport> {
+        TestStrategy.copy_directory(from, to, mode, filter)
+    }
+
+    fn init_converts(&self, _path: &Path) -> Result<bool> {
+        Ok(true)
+    }
+
+    fn initialize_directory(
+        &self,
+        _path: &Path,
+        _progress: &mut dyn FnMut(InitProgress),
+    ) -> Result<StrategyInit> {
+        Ok(StrategyInit::Converted)
+    }
+}
+
+#[test]
+fn init_that_converts_refuses_a_git_operation_in_progress_before_anything_is_written() {
+    for state in GIT_STATES_IN_PROGRESS {
+        let temp = TempDir::new().unwrap();
+        let source = source(&temp);
+        run(&source, &["init", "-q"]);
+        let marker = put_git_state(&source.join(".git"), state);
+        let mut manager = Manager::with_strategy(
+            temp.path().join("registry.sqlite"),
+            Box::new(ConvertingStrategy),
+        )
+        .unwrap();
+
+        let error = manager.init(&source).unwrap_err();
+
+        assert!(matches!(error, Error::UnsafeGit(message) if message.contains(state)));
+        assert!(!source.join(".rift").exists(), "{state}");
+        assert!(!hides_marker(&source.join(".git/info/exclude")), "{state}");
+        assert!(manager.list(&source).is_err(), "{state}");
+
+        // Once the operation is over, the same workspace converts.
+        if marker.is_dir() {
+            fs::remove_dir(&marker).unwrap();
+        } else {
+            fs::remove_file(&marker).unwrap();
+        }
+        assert_eq!(
+            manager.init(&source).unwrap(),
+            InitOutcome::Converted,
+            "{state}"
+        );
     }
 }
 

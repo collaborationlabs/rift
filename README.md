@@ -44,6 +44,8 @@ rift init
 
 On Linux, first initialization of an ordinary btrfs directory performs a reflink import into a new btrfs subvolume and swaps it into the same path. On other Linux filesystems, initialization verifies native reflink support and registers the directory in place. This includes XFS and other filesystems when their `FICLONE` support succeeds. If the selected root is registered already, no conversion occurs. If its `.rift` marker is missing, `rift init` restores it and completes any required setup.
 
+A Git repository in the middle of an operation (a merge, rebase, cherry-pick, revert or bisect, or a lock another Git process holds) is registered like any other: registering copies nothing. Only an initialization that converts the directory (the btrfs import above) refuses it until the operation is over, as `rift create` does for a copy that carries `.git`.
+
 ### Create
 
 ```bash
