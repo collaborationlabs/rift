@@ -107,6 +107,8 @@ enum Command {
         #[arg(long, conflicts_with = "copy_all")]
         no_git: bool,
         #[arg(long, conflicts_with = "copy_all")]
+        no_nested_git: bool,
+        #[arg(long, conflicts_with = "copy_all")]
         no_default_excludes: bool,
     },
     Remove {
@@ -229,6 +231,7 @@ fn run() -> Result<()> {
             exclude,
             include,
             no_git,
+            no_nested_git,
             no_default_excludes,
         } => {
             let created = manager.create_reporting(
@@ -249,6 +252,7 @@ fn run() -> Result<()> {
                     .exclude(exclude)
                     .include(include)
                     .git(!no_git)
+                    .nested_git(!no_nested_git)
                     .default_excludes(!no_default_excludes),
             )?;
             let destination = created.path;
@@ -523,6 +527,20 @@ mod tests {
         assert!(matches!(cli.command, Command::Create { no_git: true, .. }));
 
         assert!(Cli::try_parse_from(["rift", "create", "--copy-all", "--no-git"]).is_err());
+    }
+
+    #[test]
+    fn create_command_accepts_no_nested_git_and_rejects_it_with_copy_all() {
+        let cli = Cli::try_parse_from(["rift", "create", "--no-nested-git"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Create {
+                no_nested_git: true,
+                ..
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["rift", "create", "--copy-all", "--no-nested-git"]).is_err());
     }
 
     #[test]

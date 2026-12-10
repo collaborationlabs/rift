@@ -1,4 +1,6 @@
 use super::{Refusals, Strategy, at, copy_owner};
+#[cfg(test)]
+use crate::filter::GitEntries;
 use crate::{CopyMode, CopyReport, Error, Result, filter::CopyFilter};
 use std::fs;
 use std::path::Path;
@@ -409,8 +411,13 @@ mod tests {
                 &source,
                 &destination,
                 CopyMode::Filtered,
-                &CopyFilter::new(&["fixtures".to_owned()], &["dist".to_owned()], false, true)
-                    .unwrap(),
+                &CopyFilter::new(
+                    &["fixtures".to_owned()],
+                    &["dist".to_owned()],
+                    GitEntries::ALL,
+                    true,
+                )
+                .unwrap(),
             )
             .unwrap();
 
@@ -667,6 +674,40 @@ mod tests {
                 "{left_out} was copied"
             );
         }
+    }
+
+    #[test]
+    fn a_nested_git_left_out_takes_git_s_monitor_socket_with_it() {
+        let temp = TempDir::new().unwrap();
+        let (source, _listener) = workspace_with_special_files(temp.path());
+        let destination = temp.path().join("destination");
+
+        let report = ApfsStrategy
+            .copy_directory(
+                &source,
+                &destination,
+                CopyMode::Filtered,
+                &CopyFilter::new(
+                    &[],
+                    &[],
+                    GitEntries {
+                        root: true,
+                        nested: false,
+                    },
+                    true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        // the FIFO beside the source is still left out by kind; the socket goes with its `.git`
+        assert_eq!(report.special_files_left_out, 1);
+        assert!(fs::symlink_metadata(destination.join("nested/.git")).is_err());
+        assert!(destination.join("nested").is_dir());
+        assert_eq!(
+            fs::read_to_string(destination.join("file.txt")).unwrap(),
+            "kept"
+        );
     }
 
     #[test]

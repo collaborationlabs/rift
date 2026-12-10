@@ -44,8 +44,8 @@ export function init({ at = process.cwd(), database } = {}) {
   return call({ command: "init", at, database })
 }
 
-export function create({ from = process.cwd(), name, into, copyAll, hooks, exclude, include, git, defaultExcludes, report, database } = {}) {
-  return call({ command: "create", from, name, into, copyAll, hooks, exclude, include, git, defaultExcludes, report, database })
+export function create({ from = process.cwd(), name, into, copyAll, hooks, exclude, include, git, nestedGit, defaultExcludes, report, database } = {}) {
+  return call({ command: "create", from, name, into, copyAll, hooks, exclude, include, git, nestedGit, defaultExcludes, report, database })
 }
 
 export function remove({ at = process.cwd(), all = false, hooks, database } = {}) {
