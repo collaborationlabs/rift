@@ -156,6 +156,10 @@ pub struct CreateOptions {
     /// Whether the workspace's own top-level `.git` is copied. On by default;
     /// off yields a plain directory with no Git history or branch.
     pub git: bool,
+    /// Whether `.git` entries below the copy's root are copied: a nested
+    /// repository's `.git` directory and a submodule's `.git` pointer file.
+    /// On by default; off leaves each such repository's files as plain files.
+    pub nested_git: bool,
     /// Whether the built-in artifact excludes seed the filter. On by default;
     /// off leaves only `exclude`, `include`, and `git: false` in effect.
     pub default_excludes: bool,
@@ -169,6 +173,7 @@ impl Default for CreateOptions {
             exclude: Vec::new(),
             include: Vec::new(),
             git: true,
+            nested_git: true,
             default_excludes: true,
         }
     }
@@ -212,14 +217,19 @@ impl CreateOptions {
         self
     }
 
+    pub fn nested_git(mut self, nested_git: bool) -> Self {
+        self.nested_git = nested_git;
+        self
+    }
+
     pub fn default_excludes(mut self, default_excludes: bool) -> Self {
         self.default_excludes = default_excludes;
         self
     }
 
     /// The copy mode and filter these options describe. Filtering only makes
-    /// sense for a filtered copy, so any exclude, include, no-git, or disabled
-    /// default excludes alongside an exact copy is rejected here, before
+    /// sense for a filtered copy, so any exclude, include, no-git, no-nested-git,
+    /// or disabled default excludes alongside an exact copy is rejected here, before
     /// anything is touched.
     ///
     /// The mode is derived from the filter: a filter that cannot drop any
@@ -233,18 +243,22 @@ impl CreateOptions {
             && (!self.exclude.is_empty()
                 || !self.include.is_empty()
                 || !self.git
+                || !self.nested_git
                 || !self.default_excludes)
         {
             return Err(Error::InvalidOptions(
-                "exclude, include, no-git, and no-default-excludes cannot be combined with an exact copy"
+                "exclude, include, no-git, no-nested-git, and no-default-excludes cannot be combined with an exact copy"
                     .into(),
             ));
         }
         // An exact copy applies no patterns, so its filter is built empty and
         // the mode below falls out of the filter alone: the two never disagree.
         let default_excludes = self.default_excludes && self.copy_mode == CopyMode::Filtered;
-        let filter =
-            filter::CopyFilter::new(&self.exclude, &self.include, !self.git, default_excludes)?;
+        let git = filter::GitEntries {
+            root: self.git,
+            nested: self.nested_git,
+        };
+        let filter = filter::CopyFilter::new(&self.exclude, &self.include, git, default_excludes)?;
         let copy_mode = if filter.can_exclude() {
             CopyMode::Filtered
         } else {

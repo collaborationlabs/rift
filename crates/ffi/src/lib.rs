@@ -26,6 +26,8 @@ enum Command {
         exclude: Option<Vec<String>>,
         include: Option<Vec<String>>,
         git: Option<bool>,
+        #[serde(rename = "nestedGit")]
+        nested_git: Option<bool>,
         #[serde(rename = "defaultExcludes")]
         default_excludes: Option<bool>,
         // answer with what the copy could not carry over, beside the path
@@ -167,6 +169,7 @@ fn execute(input: &str) -> Result<Value, Failure> {
             exclude,
             include,
             git,
+            nested_git,
             default_excludes,
             report,
         } => manager
@@ -186,6 +189,7 @@ fn execute(input: &str) -> Result<Value, Failure> {
                     .exclude(exclude.unwrap_or_default())
                     .include(include.unwrap_or_default())
                     .git(git.unwrap_or(true))
+                    .nested_git(nested_git.unwrap_or(true))
                     .default_excludes(default_excludes.unwrap_or(true)),
             )
             .map(|created| {
@@ -391,6 +395,21 @@ mod tests {
         .unwrap();
 
         assert_eq!(response["error"]["code"], "invalid_filter");
+    }
+
+    #[test]
+    fn nested_git_is_accepted_by_the_protocol() {
+        let request = serde_json::from_str::<Request>(
+            r#"{"command": "create", "from": "/tmp/app", "nestedGit": false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            request.command,
+            Command::Create {
+                nested_git: Some(false),
+                ..
+            }
+        ));
     }
 
     #[test]
