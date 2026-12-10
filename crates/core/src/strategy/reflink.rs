@@ -2,7 +2,6 @@ use super::{Refusals, Strategy, StrategyInit, at, copy_owner};
 use crate::{CopyMode, CopyReport, Error, InitProgress, Result, filter::CopyFilter};
 use std::fs;
 use std::path::Path;
-use walkdir::WalkDir;
 
 pub(super) struct LinuxReflinkStrategy;
 
@@ -97,22 +96,25 @@ fn import_directory_linux_with_filter(
     use std::os::unix::fs::MetadataExt;
 
     let mut hard_links = HashMap::new();
-    let mut directories = Vec::new();
-    for (entry, entries) in WalkDir::new(from)
-        .min_depth(1)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| filter.map_or(true, |filter| !filter.excludes_entry(from, entry)))
-        .zip(1..)
-    {
-        let entry = entry?;
+    let mut directories: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut walk = super::readable_walk(from, filter);
+    let mut entries = 0;
+    while let Some(step) = walk.next(refusals) {
+        entries += 1;
+        let (entry, relative, metadata) = match step? {
+            super::Step::Entry {
+                entry,
+                relative,
+                metadata,
+            } => (entry, relative, metadata),
+            super::Step::FolderRefused(relative) => {
+                let _ = fs::remove_dir(to.join(&relative));
+                directories.retain(|(source, _)| *source != from.join(&relative));
+                continue;
+            }
+        };
         let source = entry.path();
-        let destination = to.join(
-            source
-                .strip_prefix(from)
-                .map_err(|error| Error::Path(error.to_string()))?,
-        );
-        let metadata = fs::symlink_metadata(source).map_err(at("reading", source))?;
+        let destination = to.join(&relative);
         let file_type = metadata.file_type();
         if file_type.is_dir() {
             fs::create_dir(&destination).map_err(at("making the folder for", source))?;
@@ -123,7 +125,17 @@ fn import_directory_linux_with_filter(
             if let Some(existing) = hard_links.get(&key) {
                 fs::hard_link(existing, &destination).map_err(at("linking the copy of", source))?;
             } else {
-                reflink_file_linux(source, &destination)?;
+                // only a refusal to open the source leaves the file out (`reading`); one at the
+                // destination (`making the copy of`) still fails the copy
+                match reflink_file_linux(source, &destination) {
+                    Ok(()) => {}
+                    Err(Error::Fs {
+                        operation: "reading",
+                        source: cause,
+                        ..
+                    }) if refusals.unreadable(&cause, &relative) => continue,
+                    Err(error) => return Err(error),
+                }
                 if metadata.nlink() > 1 {
                     hard_links.insert(key, destination.clone());
                 }

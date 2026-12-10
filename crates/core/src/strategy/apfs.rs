@@ -1,10 +1,10 @@
-use super::{Refusals, Strategy, at, copy_owner};
-#[cfg(test)]
-use crate::filter::GitEntries;
-use crate::{CopyMode, CopyReport, Error, Result, filter::CopyFilter};
+use super::{Refusals, Step, Strategy, at, copy_owner, readable_walk};
+use crate::{
+    CopyMode, CopyReport, Error, Result,
+    filter::{CopyFilter, GitEntries},
+};
 use std::fs;
-use std::path::Path;
-use walkdir::WalkDir;
+use std::path::{Path, PathBuf};
 
 pub(super) struct ApfsStrategy;
 
@@ -18,9 +18,24 @@ impl Strategy for ApfsStrategy {
     ) -> Result<CopyReport> {
         match mode {
             // the whole tree in one clone: what it cannot give the copy, it leaves as the caller's
-            CopyMode::All => {
-                clone_path_apfs(from, to, Cloned::Workspace).map(|()| CopyReport::default())
-            }
+            CopyMode::All => match clone_path_apfs(from, to, Cloned::Workspace) {
+                Ok(()) => Ok(CopyReport::default()),
+                // One call cannot leave out what this account may not read: the walk does, with
+                // a filter that drops nothing, so an exact copy names what it left out as a
+                // filtered one does.
+                Err(Error::Fs { source, .. })
+                    if matches!(source.raw_os_error(), Some(libc::EACCES | libc::EPERM)) =>
+                {
+                    if to.exists() {
+                        fs::remove_dir_all(to).map_err(at("removing the partial copy", to))?;
+                    }
+                    let mut refusals = Refusals::note();
+                    let everything = CopyFilter::new(&[], &[], GitEntries::ALL, false)?;
+                    clone_filtered_directory_apfs(from, to, &everything, &mut refusals)?;
+                    Ok(refusals.report)
+                }
+                Err(error) => Err(error),
+            },
             CopyMode::Filtered => {
                 let mut refusals = Refusals::note();
                 clone_filtered_directory_apfs(from, to, filter, &mut refusals)?;
@@ -40,22 +55,24 @@ fn clone_filtered_directory_apfs(
     use std::os::unix::fs::MetadataExt;
 
     let mut hard_links = HashMap::new();
-    let mut directories = Vec::new();
+    let mut directories: Vec<(PathBuf, PathBuf)> = Vec::new();
     fs::create_dir(to).map_err(at("making the folder", to))?;
-    for entry in WalkDir::new(from)
-        .min_depth(1)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|entry| !filter.excludes_entry(from, entry))
-    {
-        let entry = entry?;
+    let mut walk = readable_walk(from, Some(filter));
+    while let Some(step) = walk.next(refusals) {
+        let (entry, relative, metadata) = match step? {
+            Step::Entry {
+                entry,
+                relative,
+                metadata,
+            } => (entry, relative, metadata),
+            Step::FolderRefused(relative) => {
+                let _ = fs::remove_dir(to.join(&relative));
+                directories.retain(|(source, _)| *source != from.join(&relative));
+                continue;
+            }
+        };
         let source = entry.path();
-        let destination = to.join(
-            source
-                .strip_prefix(from)
-                .map_err(|error| Error::Path(error.to_string()))?,
-        );
-        let metadata = fs::symlink_metadata(source).map_err(at("reading", source))?;
+        let destination = to.join(&relative);
         let file_type = metadata.file_type();
         if file_type.is_dir() {
             fs::create_dir(&destination).map_err(at("making the folder for", source))?;
@@ -67,7 +84,16 @@ fn clone_filtered_directory_apfs(
                 fs::hard_link(existing, &destination).map_err(at("linking the copy of", source))?;
                 continue;
             }
-            clone_path_apfs(source, &destination, Cloned::Entry)?;
+            // `clonefile` does not say whether the source or the destination refused it: the
+            // entry is left out only when the source itself may not be opened for reading
+            match clone_path_apfs(source, &destination, Cloned::Entry) {
+                Ok(()) => {}
+                Err(error @ Error::Fs { .. }) => match fs::File::open(source) {
+                    Err(cause) if refusals.unreadable(&cause, &relative) => continue,
+                    _ => return Err(error),
+                },
+                Err(error) => return Err(error),
+            }
             if metadata.nlink() > 1 {
                 hard_links.insert(key, destination.clone());
             }
@@ -566,20 +592,148 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_file_this_account_may_not_read_fails_the_copy_naming_it_not_as_a_filesystem_without_clones()
-     {
+    // A source holding what this account may not read, each kind of refusal once: a file of
+    // mode 000, a folder of mode 000, a folder of mode 644 (its names may be listed, nothing in it
+    // reached), and a file whose mode lets it be read but an access list refuses. Answers the
+    // modes to put back, so the temporary folder can be removed.
+    fn source_with_unreadable_entries(temp: &Path) -> (PathBuf, Vec<(PathBuf, u32)>) {
+        let source = temp.join("source");
+        fs::create_dir_all(source.join("kept/deeper")).unwrap();
+        fs::write(source.join("kept/deeper/file.txt"), "kept").unwrap();
+        fs::write(source.join("readable.txt"), "readable").unwrap();
+        fs::write(source.join("secret.key"), "key").unwrap();
+        fs::create_dir(source.join("locked")).unwrap();
+        fs::write(source.join("locked/inside.txt"), "inside").unwrap();
+        fs::create_dir(source.join("listed")).unwrap();
+        fs::write(source.join("listed/inside.txt"), "inside").unwrap();
+        fs::write(source.join("denied.txt"), "denied").unwrap();
+        // macOS's own `chmod`: a GNU one on the path (Nix's) has no access lists
+        let denied = std::process::Command::new("/bin/chmod")
+            .args(["+a", &format!("user:{} deny read", whoami()), "denied.txt"])
+            .current_dir(&source)
+            .status()
+            .unwrap();
+        assert!(denied.success(), "an access list could not be set");
+        // (entry, its refusing mode, the mode to put back)
+        let modes = [
+            (source.join("secret.key"), 0o000, 0o600),
+            (source.join("locked"), 0o000, 0o755),
+            (source.join("listed"), 0o644, 0o755),
+        ];
+        for (path, refusing, _) in &modes {
+            fs::set_permissions(path, fs::Permissions::from_mode(*refusing)).unwrap();
+        }
+        let restore = modes
+            .into_iter()
+            .map(|(path, _, back)| (path, back))
+            .collect();
+        (source, restore)
+    }
+
+    fn whoami() -> String {
+        let out = std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn restore(modes: &[(PathBuf, u32)]) {
+        for (path, mode) in modes {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
+        }
+    }
+
+    fn running_as_root() -> bool {
         // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
+        unsafe { libc::geteuid() == 0 }
+    }
+
+    #[test]
+    fn a_rift_leaves_out_what_this_account_may_not_read_and_names_it() {
+        if running_as_root() {
+            eprintln!("skipped: root may read any file");
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let (source, modes) = source_with_unreadable_entries(temp.path());
+        let destination = temp.path().join("destination");
+
+        let copied = ApfsStrategy.copy_directory(
+            &source,
+            &destination,
+            CopyMode::Filtered,
+            &CopyFilter::default(),
+        );
+        restore(&modes);
+        let report = copied.unwrap();
+
+        let mut left_out = report.unreadable_left_out.clone();
+        left_out.sort();
+        assert_eq!(
+            left_out,
+            ["denied.txt", "listed", "locked", "secret.key"].map(PathBuf::from)
+        );
+        for gone in ["denied.txt", "listed", "locked", "secret.key"] {
+            assert!(
+                fs::symlink_metadata(destination.join(gone)).is_err(),
+                "{gone} was copied"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(destination.join("readable.txt")).unwrap(),
+            "readable"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("kept/deeper/file.txt")).unwrap(),
+            "kept"
+        );
+        assert_eq!(report.special_files_left_out, 0);
+    }
+
+    #[test]
+    fn a_whole_tree_copy_leaves_out_and_names_what_it_may_not_read() {
+        if running_as_root() {
+            eprintln!("skipped: root may read any file");
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let (source, modes) = source_with_unreadable_entries(temp.path());
+        let destination = temp.path().join("destination");
+
+        let copied = ApfsStrategy.copy_directory(
+            &source,
+            &destination,
+            CopyMode::All,
+            &CopyFilter::default(),
+        );
+        restore(&modes);
+        let report = copied.unwrap();
+
+        let mut left_out = report.unreadable_left_out.clone();
+        left_out.sort();
+        assert_eq!(
+            left_out,
+            ["denied.txt", "listed", "locked", "secret.key"].map(PathBuf::from)
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("kept/deeper/file.txt")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn an_entry_of_the_root_s_git_it_may_not_read_fails_the_copy_naming_it() {
+        if running_as_root() {
             eprintln!("skipped: root may read any file");
             return;
         }
         let temp = TempDir::new().unwrap();
         let source = temp.path().join("source");
-        fs::create_dir(&source).unwrap();
-        let secret = source.join("secret.key");
-        fs::write(&secret, "key").unwrap();
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        let pack = source.join(".git/objects/pack/pack-1.pack");
+        fs::create_dir_all(pack.parent().unwrap()).unwrap();
+        fs::write(&pack, "pack").unwrap();
+        fs::set_permissions(&pack, fs::Permissions::from_mode(0o000)).unwrap();
 
         let error = ApfsStrategy
             .copy_directory(
@@ -589,10 +743,10 @@ mod tests {
                 &CopyFilter::default(),
             )
             .unwrap_err();
-        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&pack, fs::Permissions::from_mode(0o600)).unwrap();
 
         assert!(
-            matches!(&error, Error::Fs { operation: "cloning", path, .. } if *path == secret),
+            matches!(&error, Error::Fs { operation: "cloning", path, .. } if *path == pack),
             "{error}"
         );
     }
@@ -674,6 +828,39 @@ mod tests {
                 "{left_out} was copied"
             );
         }
+    }
+
+    #[test]
+    fn a_nested_git_left_out_is_not_named_among_what_it_may_not_read() {
+        if running_as_root() {
+            eprintln!("skipped: root may read any file");
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        let git = source.join("vendor/lib/.git");
+        fs::create_dir_all(&git).unwrap();
+        fs::write(source.join("vendor/lib/lib.ts"), "lib").unwrap();
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o000)).unwrap();
+        let filter = CopyFilter::new(
+            &[],
+            &[],
+            GitEntries {
+                root: true,
+                nested: false,
+            },
+            false,
+        )
+        .unwrap();
+
+        let destination = temp.path().join("destination");
+        let report =
+            ApfsStrategy.copy_directory(&source, &destination, CopyMode::Filtered, &filter);
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(report.unwrap().unreadable_left_out.is_empty());
+        assert!(destination.join("vendor/lib/lib.ts").is_file());
+        assert!(!destination.join("vendor/lib/.git").exists());
     }
 
     #[test]

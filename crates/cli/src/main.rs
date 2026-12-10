@@ -256,7 +256,7 @@ fn run() -> Result<()> {
                     .default_excludes(!no_default_excludes),
             )?;
             let destination = created.path;
-            let report = created.report;
+            let report = &created.report;
             match report.owners_not_kept {
                 0 => {}
                 1 => eprintln!(
@@ -271,6 +271,16 @@ fn run() -> Result<()> {
                 1 => eprintln!("1 extended attribute was left off: the system keeps it to itself"),
                 count => eprintln!(
                     "{count} extended attributes were left off: the system keeps them to itself"
+                ),
+            }
+            match report.unreadable_left_out.len() {
+                0 => {}
+                1 => eprintln!(
+                    "1 entry was left out: the system would not let this account read it ({})",
+                    report.unreadable_left_out[0].display()
+                ),
+                count => eprintln!(
+                    "{count} entries were left out: the system would not let this account read them"
                 ),
             }
             match report.special_files_left_out {

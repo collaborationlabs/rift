@@ -86,10 +86,11 @@ pub enum Error {
 /// What a copy could not carry over from its source. An owner or an attribute the system refused
 /// to the account making the copy leaves that entry copied, with that one part left as the system
 /// made it. A special file (a socket, a FIFO, a device) is left out of the copy whole: a copy of
-/// one would be a name with nothing behind it (no process listens on a copied socket). A copy of
-/// the whole tree in one call (`CopyMode::All` on APFS, a btrfs snapshot) is made by the system as
-/// it may, and counts none.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// one would be a name with nothing behind it (no process listens on a copied socket). An entry
+/// the system refuses to let this account read (a file it may not open, a folder it may not list
+/// or enter) is left out whole, and named. A copy of the whole tree in one call (`CopyMode::All`
+/// on APFS, a btrfs snapshot) is made by the system as it may, and counts none.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CopyReport {
     /// Entries whose copy has the copying account's owner or group in place of its source's: the
     /// system refused them (a file another account owns, a group this account is not in).
@@ -100,6 +101,12 @@ pub struct CopyReport {
     /// Sockets, FIFOs and device files the copy left out (git's file-system monitor keeps a
     /// socket in a repository's `.git`).
     pub special_files_left_out: usize,
+    /// Entries the copy left out because the system refused to let this account read them (EACCES
+    /// or EPERM): a file it may not open, a folder it may not list or enter (with everything in
+    /// it). Each is named by its path relative to the workspace copied (the registered workspace
+    /// that holds `from`, not `from` itself), so a caller can leave exactly those entries alone.
+    /// An entry of the root's own `.git` is never left out: the copy fails on it.
+    pub unreadable_left_out: Vec<PathBuf>,
 }
 
 /// A rift made by `create`, and what its copy could not carry over.

@@ -130,23 +130,25 @@ fn production_supported_linux_filesystem_cleans_partial_copy_failure() {
     manager.init(&source).unwrap();
     assert_only_registered_path(&manager, &source);
 
-    let unreadable = source.join("unreadable.txt");
-    fs::write(&unreadable, "secret").unwrap();
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    // git's own data is never left out: an unreadable pack fails the copy part-way
+    let pack = source.join(".git/objects/pack/pack-unreadable.pack");
+    fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    fs::write(&pack, "pack").unwrap();
+    fs::set_permissions(&pack, fs::Permissions::from_mode(0o000)).unwrap();
     let storage = temp.path().join(".rifts/source");
-    let expected = storage.join("unreadable-entry");
+    let expected = storage.join("unreadable-pack");
 
     let error = manager
         .create(Create {
             from: source.clone(),
-            name: Some("unreadable-entry".into()),
+            name: Some("unreadable-pack".into()),
             into: None,
         })
         .unwrap_err();
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&pack, fs::Permissions::from_mode(0o600)).unwrap();
 
     assert!(
-        matches!(&error, Error::Fs { path, .. } if *path == unreadable),
+        matches!(&error, Error::Fs { path, .. } if *path == pack),
         "{error}"
     );
     assert!(source.join(".rift").exists());
@@ -154,6 +156,58 @@ fn production_supported_linux_filesystem_cleans_partial_copy_failure() {
     assert!(manager.list(&source).unwrap().is_empty());
     assert_only_registered_path(&manager, &source);
     assert_reflink_probe_cleaned_up(&storage);
+}
+
+#[test]
+fn production_supported_linux_filesystem_leaves_out_and_names_what_it_may_not_read() {
+    if !requires_supported_linux_filesystem_tests() {
+        return;
+    }
+    // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root may read any file");
+        return;
+    }
+    let temp = current_filesystem_temp();
+    let source = rich_git_workspace(temp.path());
+    let registry = temp.path().join("registry.sqlite");
+    let mut manager = Manager::open(&registry).unwrap();
+    manager.init(&source).unwrap();
+
+    let unreadable = source.join("unreadable.txt");
+    fs::write(&unreadable, "secret").unwrap();
+    let locked = source.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("inside.txt"), "inside").unwrap();
+    let listed = source.join("listed");
+    fs::create_dir(&listed).unwrap();
+    fs::write(listed.join("inside.txt"), "inside").unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&listed, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let created = manager.create_reporting(
+        Create::new(&source).with_name(Some("unreadable-entries".into())),
+        CreateOptions::default(),
+    );
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&listed, fs::Permissions::from_mode(0o755)).unwrap();
+    let created = created.unwrap();
+
+    let mut left_out = created.report.unreadable_left_out.clone();
+    left_out.sort();
+    assert_eq!(
+        left_out,
+        ["listed", "locked", "unreadable.txt"].map(PathBuf::from)
+    );
+    for gone in ["listed", "locked", "unreadable.txt"] {
+        assert!(
+            fs::symlink_metadata(created.path.join(gone)).is_err(),
+            "{gone} was copied"
+        );
+    }
+    assert_rich_copy(&created.path);
 }
 
 #[test]

@@ -63,6 +63,9 @@ struct CreatedValue {
     owners_not_kept: usize,
     attributes_not_kept: usize,
     special_files_left_out: usize,
+    // as text: a name that is not UTF-8 (possible on Linux) is sent with its bad bytes replaced,
+    // rather than failing the answer after the rift was made
+    unreadable_left_out: Vec<String>,
 }
 
 impl From<Created> for CreatedValue {
@@ -72,6 +75,12 @@ impl From<Created> for CreatedValue {
             owners_not_kept: created.report.owners_not_kept,
             attributes_not_kept: created.report.attributes_not_kept,
             special_files_left_out: created.report.special_files_left_out,
+            unreadable_left_out: created
+                .report
+                .unreadable_left_out
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
         }
     }
 }
@@ -551,6 +560,7 @@ mod tests {
                 owners_not_kept: 2,
                 attributes_not_kept: 1,
                 special_files_left_out: 3,
+                unreadable_left_out: vec!["secret.key".to_owned(), "locked".to_owned()],
             }),
         })
         .unwrap();
@@ -560,7 +570,8 @@ mod tests {
                 "path": "/tmp/child",
                 "ownersNotKept": 2,
                 "attributesNotKept": 1,
-                "specialFilesLeftOut": 3
+                "specialFilesLeftOut": 3,
+                "unreadableLeftOut": ["secret.key", "locked"]
             })
         );
     }
