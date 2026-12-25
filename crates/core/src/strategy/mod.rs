@@ -284,18 +284,18 @@ pub(crate) fn copy_owner(
 /// cannot be reached (mode 644) is refused here, before its copy is made.
 #[cfg(unix)]
 fn readable_directory(path: &Path) -> std::io::Result<()> {
+    may(path, libc::R_OK | libc::X_OK)
+}
+
+/// Whether the copying account may use the entry so: its mode, its access list, and the rules of
+/// a sandbox or the system.
+#[cfg(unix)]
+fn may(path: &Path, uses: libc::c_int) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     // SAFETY: `name` is a null-terminated C string that lives for the call.
-    let answer = unsafe {
-        libc::faccessat(
-            libc::AT_FDCWD,
-            name.as_ptr(),
-            libc::R_OK | libc::X_OK,
-            libc::AT_EACCESS,
-        )
-    };
+    let answer = unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), uses, libc::AT_EACCESS) };
     if answer == 0 {
         Ok(())
     } else {
