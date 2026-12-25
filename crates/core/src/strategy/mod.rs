@@ -352,6 +352,12 @@ impl<P: FnMut(&walkdir::DirEntry) -> bool> ReadableWalk<'_, P> {
             .map_err(|error| Error::Path(error.to_string()))
     }
 
+    /// Passes over what is in the folder the last step answered.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn skip_current_dir(&mut self) {
+        self.walk.skip_current_dir();
+    }
+
     pub(crate) fn next(&mut self, refusals: &mut Refusals) -> Option<Result<Step>> {
         loop {
             let entry = match self.walk.next()? {

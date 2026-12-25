@@ -71,7 +71,7 @@ Tune the excluded set per invocation with `--exclude <PATTERN>` and `--include <
 
 `--into` normally has to point outside the workspace being copied, because a copy would otherwise contain every earlier rift. A destination inside the workspace is accepted when the filter leaves it out — an `--exclude` (or a default exclude) matches the destination directory or one above it, as in `rift create --into .ade/drafts --exclude /.ade/drafts` — since a filtered copy never descends into an excluded directory. The adjacent `.trash` storage lands under the same excluded directory. An exact copy (`--copy-all`, or a filter that drops nothing) applies no patterns and is always refused there.
 
-On btrfs, exact copies use writable subvolume snapshots and filtered copies use a reflink import into a new subvolume. On other reflink-capable Linux filesystems, Rift reflink-clones the selected directory tree. On macOS, exact copies use APFS `clonefile`, and filtered copies clone included entries.
+On btrfs, exact copies use writable subvolume snapshots and filtered copies use a reflink import into a new subvolume. On other reflink-capable Linux filesystems, Rift reflink-clones the selected directory tree. On macOS, exact copies use APFS `clonefile`, and filtered copies clone each folder that holds nothing to leave out in one call, and the entries of the others one by one.
 
 When the workspace is a Git repository, the new workspace has detached `HEAD` and retains index and working-tree state.
 

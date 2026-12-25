@@ -1,8 +1,9 @@
-use super::{Refusals, Step, Strategy, at, copy_owner, readable_walk};
+use super::{Refusals, Step, Strategy, at, copy_owner, readable_directory, readable_walk};
 use crate::{
     CopyMode, CopyReport, Error, Result,
     filter::{CopyFilter, GitEntries},
 };
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -57,6 +58,7 @@ fn clone_filtered_directory_apfs(
     let mut hard_links = HashMap::new();
     let mut directories: Vec<(PathBuf, PathBuf)> = Vec::new();
     fs::create_dir(to).map_err(at("making the folder", to))?;
+    let plain = plain_folders(from, to, filter)?;
     let mut walk = readable_walk(from, Some(filter));
     while let Some(step) = walk.next(refusals) {
         let (entry, relative, metadata) = match step? {
@@ -75,6 +77,12 @@ fn clone_filtered_directory_apfs(
         let destination = to.join(&relative);
         let file_type = metadata.file_type();
         if file_type.is_dir() {
+            if plain.contains(source)
+                && clone_plain_folder(source, &destination, &relative, filter)?
+            {
+                walk.skip_current_dir();
+                continue;
+            }
             fs::create_dir(&destination).map_err(at("making the folder for", source))?;
             directories.push((source.to_path_buf(), destination));
         } else if file_type.is_file() {
@@ -112,6 +120,168 @@ fn clone_filtered_directory_apfs(
     }
     copy_metadata_apfs(from, to, MetadataTarget::Directory, refusals)?;
     Ok(())
+}
+
+/// The folders under `from` that one `clonefile` copies into `to` (made, and empty) as the walk
+/// would: nothing in them, at any depth, is left out by the filter, or copied otherwise by a call
+/// on the folder than by one on the entry ([`copied_alike`]).
+///
+/// An entry can still come between this look and the clone: [`clone_plain_folder`] looks again.
+fn plain_folders(from: &Path, to: &Path, filter: &CopyFilter) -> Result<HashSet<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+
+    // Of an access list that what is made in a folder inherits, a clone gives its top alone its part.
+    if has_access_list(to)? {
+        return Ok(HashSet::new());
+    }
+    let device = fs::symlink_metadata(from)
+        .map_err(at("reading", from))?
+        .dev();
+    let made = fs::symlink_metadata(to).map_err(at("reading", to))?;
+    let mut plain = HashSet::new();
+    let mut walk = walkdir::WalkDir::new(from).min_depth(1).into_iter();
+    while let Some(entry) = walk.next() {
+        let apart = match &entry {
+            Err(error) => match error.path() {
+                Some(path) => path,
+                None => return Ok(HashSet::new()),
+            },
+            Ok(entry) => {
+                let is_dir = entry.file_type().is_dir();
+                let excluded = filter.excludes_entry(from, entry);
+                if excluded && is_dir {
+                    walk.skip_current_dir();
+                }
+                let alike = !excluded
+                    && entry.metadata().is_ok_and(|metadata| {
+                        metadata.dev() == device && copied_alike(entry.path(), &metadata, &made)
+                    });
+                if alike {
+                    if is_dir {
+                        plain.insert(entry.path().to_path_buf());
+                    }
+                    continue;
+                }
+                entry.path()
+            }
+        };
+        // a folder leaves the set with every folder above it, so none is left above one not in it
+        plain.remove(apart);
+        for folder in apart.ancestors().skip(1) {
+            if !plain.remove(folder) {
+                break;
+            }
+        }
+    }
+    Ok(plain)
+}
+
+/// Whether a `clonefile` of the folder an entry is in gives the entry's copy what the walk gives
+/// it. `made` is the copy's top folder, whose owner and group every entry made in it gets.
+fn copied_alike(path: &Path, metadata: &fs::Metadata, made: &fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt as _;
+    use std::os::unix::fs::MetadataExt;
+
+    // `sys/stat.h`: a file whose contents are not on this machine (iCloud Drive's)
+    const SF_DATALESS: u32 = 0x4000_0000;
+
+    if (metadata.uid(), metadata.gid()) != (made.uid(), made.gid()) {
+        return false;
+    }
+    let file_type = metadata.file_type();
+    if file_type.is_file() {
+        // The walk links the copies of one file's names to each other. The system may turn a
+        // clone's set-id bits off.
+        return metadata.nlink() == 1
+            && metadata.mode() & 0o6000 == 0
+            && metadata.st_flags() & SF_DATALESS == 0
+            && !is_locked(metadata);
+    }
+    // the walk gives the copy of a folder or a link none of its flags
+    metadata.st_flags() == 0
+        && (file_type.is_symlink() || file_type.is_dir() && readable_directory(path).is_ok())
+}
+
+/// Whether the system refuses every change to the entry, its removal included.
+fn is_locked(metadata: &fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+
+    const LOCKED: u32 = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND;
+    metadata.st_flags() & LOCKED != 0
+}
+
+/// Clones a folder of [`plain_folders`] by one call. `false`, with nothing left at `to`, where the
+/// system refused the call or the folder is no longer what was looked at: the walk then makes the
+/// copy, and names what stands in its way.
+fn clone_plain_folder(
+    from: &Path,
+    to: &Path,
+    relative: &Path,
+    filter: &CopyFilter,
+) -> Result<bool> {
+    let cloned = clone_path_apfs(from, to, Cloned::Entry).is_ok()
+        && finish_cloned_folder(from, to, relative, filter).unwrap_or(false);
+    if !cloned && fs::symlink_metadata(to).is_ok() {
+        fs::remove_dir_all(to).map_err(at("removing the partial copy", to))?;
+    }
+    Ok(cloned)
+}
+
+/// Gives each folder of a clone its source's times, which the making of its entries changed.
+/// `false` where the clone holds what the walk leaves out: an entry that came since the look.
+fn finish_cloned_folder(
+    from: &Path,
+    to: &Path,
+    relative: &Path,
+    filter: &CopyFilter,
+) -> Result<bool> {
+    let mut folders = vec![(from.to_path_buf(), to.to_path_buf())];
+    for entry in walkdir::WalkDir::new(to).min_depth(1) {
+        let entry = entry?;
+        let inside = entry
+            .path()
+            .strip_prefix(to)
+            .map_err(|error| Error::Path(error.to_string()))?;
+        let file_type = entry.file_type();
+        let is_special = !(file_type.is_dir() || file_type.is_file() || file_type.is_symlink());
+        if is_special || filter.excludes(&relative.join(inside), file_type.is_dir()) {
+            return Ok(false);
+        }
+        if file_type.is_dir() {
+            folders.push((from.join(inside), entry.into_path()));
+        }
+    }
+    // after the walk above, whose reading of a folder is an access of it
+    for (source, folder) in folders {
+        let metadata = fs::symlink_metadata(&source).map_err(at("reading", &source))?;
+        set_times(&folder, &metadata, &source)?;
+    }
+    Ok(true)
+}
+
+/// Whether an entry has an access list, given to it or inherited as it was made.
+fn has_access_list(path: &Path) -> Result<bool> {
+    // `sys/acl.h`, which the `libc` crate does not declare
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    unsafe extern "C" {
+        fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(list: *mut libc::c_void) -> libc::c_int;
+    }
+
+    let name = c_path(path)?;
+    // SAFETY: `name` is a null-terminated C string that lives for the call.
+    let list = unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) };
+    if !list.is_null() {
+        // SAFETY: `list` was allocated by `acl_get_link_np`, and is freed once.
+        unsafe { acl_free(list) };
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    // an entry with no list, and a filesystem that keeps none
+    if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTSUP)) {
+        return Ok(false);
+    }
+    Err(at("reading the access list of", path)(error))
 }
 
 // What one `clonefile` copies: one entry, or the whole workspace, whose failure can be the
@@ -173,6 +343,17 @@ fn copy_metadata_apfs(
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let metadata = fs::symlink_metadata(from).map_err(at("reading", from))?;
+    // `clonefile` gave a file's copy its mode and times, and most often its owner. Setting what is
+    // already so is one more change for the disk and for whoever watches it. A locked file goes on
+    // to the calls below, which the system refuses: nothing could remove its copy.
+    if matches!(target, MetadataTarget::ClonedFile) && !is_locked(&metadata) {
+        let copy = fs::symlink_metadata(to).map_err(at("reading the copy of", from))?;
+        if (copy.uid(), copy.gid(), copy.mode())
+            == (metadata.uid(), metadata.gid(), metadata.mode())
+        {
+            return Ok(());
+        }
+    }
     let destination = c_path(to)?;
     copy_owner(&destination, &metadata, from, refusals)?;
     if !matches!(target, MetadataTarget::ClonedFile) {
@@ -182,6 +363,13 @@ fn copy_metadata_apfs(
         fs::set_permissions(to, fs::Permissions::from_mode(metadata.mode()))
             .map_err(at("copying the mode of", from))?;
     }
+    set_times(to, &metadata, from)
+}
+
+fn set_times(to: &Path, metadata: &fs::Metadata, from: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let destination = c_path(to)?;
     let times = [
         libc::timespec {
             tv_sec: metadata.atime(),
@@ -988,5 +1176,330 @@ mod tests {
         );
         assert_eq!(xattr_len(&copied_file, "com.example.tag"), 4);
         assert_eq!(xattr_len(&destination.join("locked"), "com.example.tag"), 4);
+    }
+
+    // What a copy is to keep of each entry under `root`, by its path from there.
+    fn facts(root: &Path) -> std::collections::BTreeMap<PathBuf, [i64; 7]> {
+        walkdir::WalkDir::new(root)
+            .into_iter()
+            .map(|entry| {
+                let path = entry.unwrap().into_path();
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                let is_dir = metadata.is_dir();
+                let facts = [
+                    i64::from(metadata.mode()),
+                    i64::from(metadata.uid()),
+                    i64::from(metadata.gid()),
+                    metadata.mtime(),
+                    metadata.mtime_nsec(),
+                    if is_dir { 0 } else { metadata.len() as i64 },
+                    xattr_len(&path, "com.example.tag") as i64,
+                ];
+                (path.strip_prefix(root).unwrap().to_path_buf(), facts)
+            })
+            .collect()
+    }
+
+    fn set_old_times(path: &Path, seconds: i64) {
+        let time = libc::timespec {
+            tv_sec: seconds,
+            tv_nsec: 123_456_789,
+        };
+        let path = c_path(path).unwrap();
+        // SAFETY: `path` is a valid C string and the array holds the two times the call reads.
+        let result = unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                [time, time].as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    fn set_flags(path: &Path, flags: u32) {
+        let path = c_path(path).unwrap();
+        // SAFETY: `path` is a valid C string that lives for the call.
+        let result = unsafe { libc::chflags(path.as_ptr(), flags) };
+        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    // A group this account may give a file, other than the one `path` has.
+    fn another_group(path: &Path) -> Option<u32> {
+        // SAFETY: a null list with size 0 asks for the number of groups; the second call fills a
+        // list of that size.
+        let groups = unsafe {
+            let count = libc::getgroups(0, std::ptr::null_mut());
+            let mut groups = vec![0; count as usize];
+            libc::getgroups(count, groups.as_mut_ptr());
+            groups
+        };
+        let own = fs::metadata(path).unwrap().gid();
+        groups.into_iter().find(|group| *group != own)
+    }
+
+    fn plain_in(source: &Path, copy: &Path) -> Vec<PathBuf> {
+        let mut plain: Vec<_> = plain_folders(source, copy, &CopyFilter::default())
+            .unwrap()
+            .into_iter()
+            .map(|folder| folder.strip_prefix(source).unwrap().to_path_buf())
+            .collect();
+        plain.sort();
+        plain
+    }
+
+    #[test]
+    fn a_folder_cloned_whole_keeps_what_the_walk_keeps() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        let whole = source.join("whole");
+        fs::create_dir_all(whole.join("deep/empty")).unwrap();
+        fs::write(whole.join("deep/file.txt"), "kept").unwrap();
+        fs::write(whole.join("read-only"), "kept").unwrap();
+        std::os::unix::fs::symlink("nowhere", whole.join("deep/link")).unwrap();
+        for tagged in ["", "deep", "deep/file.txt"] {
+            set_xattr(&whole.join(tagged), "com.example.tag", b"kept");
+        }
+        fs::set_permissions(whole.join("read-only"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(whole.join("deep/empty"), fs::Permissions::from_mode(0o1710)).unwrap();
+        // beside it, a folder the walk makes, with one in it that is cloned whole
+        fs::create_dir_all(source.join("walked/node_modules")).unwrap();
+        fs::create_dir_all(source.join("walked/inside")).unwrap();
+        fs::write(source.join("walked/file.txt"), "kept").unwrap();
+        fs::set_permissions(
+            source.join("walked/file.txt"),
+            fs::Permissions::from_mode(0o4755),
+        )
+        .unwrap();
+        fs::write(source.join("walked/inside/file.txt"), "kept").unwrap();
+        for (nth, entry) in walkdir::WalkDir::new(&source)
+            .contents_first(true)
+            .into_iter()
+            .enumerate()
+        {
+            set_old_times(entry.unwrap().path(), 1_600_000_000 + nth as i64);
+        }
+        let mut expected = facts(&source);
+        expected.remove(Path::new("walked/node_modules"));
+
+        let report = ApfsStrategy
+            .copy_directory(
+                &source,
+                &destination,
+                CopyMode::Filtered,
+                &CopyFilter::default(),
+            )
+            .unwrap();
+
+        assert_eq!(report, CopyReport::default());
+        assert_eq!(facts(&destination), expected);
+        assert_eq!(
+            fs::read_link(destination.join("whole/deep/link")).unwrap(),
+            Path::new("nowhere")
+        );
+        assert_eq!(
+            plain_in(&source, &destination),
+            ["walked/inside", "whole", "whole/deep", "whole/deep/empty"].map(PathBuf::from)
+        );
+    }
+
+    // Each folder holds, two levels down, one entry that a clone of the folder copies otherwise
+    // than the walk, and beside it a folder that holds nothing of the kind.
+    #[test]
+    fn a_folder_is_cloned_whole_only_where_the_walk_makes_the_same_copy() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        let copy = temp.path().join("copy");
+        let odd = |name: &str| {
+            fs::create_dir_all(source.join(name).join("beside")).unwrap();
+            fs::create_dir_all(source.join(name).join("deep")).unwrap();
+            let entry = source.join(name).join("deep/entry");
+            fs::write(&entry, "kept").unwrap();
+            entry
+        };
+        fs::create_dir(temp.path().join("copy")).unwrap();
+        odd("nothing");
+        let excluded = odd("excluded");
+        fs::create_dir(excluded.with_file_name("node_modules")).unwrap();
+        let linked = odd("linked");
+        fs::hard_link(&linked, linked.with_file_name("again")).unwrap();
+        let fifo = odd("fifo");
+        make_fifo(&fifo.with_file_name("pipe"));
+        let set_id = odd("set-id");
+        fs::set_permissions(&set_id, fs::Permissions::from_mode(0o4755)).unwrap();
+        // a sandbox can drop the bit without a word
+        let set_id_kept = fs::metadata(&set_id).unwrap().mode() & 0o4000 != 0;
+        let locked_file = odd("locked-file");
+        set_flags(&locked_file, libc::UF_IMMUTABLE);
+        let locked_folder = odd("locked-folder").with_file_name("folder");
+        fs::create_dir(&locked_folder).unwrap();
+        set_flags(&locked_folder, libc::UF_IMMUTABLE);
+        let refused = odd("refused").with_file_name("folder");
+        fs::create_dir(&refused).unwrap();
+        fs::set_permissions(&refused, fs::Permissions::from_mode(0o000)).unwrap();
+        // empty, and its names may be listed: only entering it is refused
+        let listed = odd("listed").with_file_name("folder");
+        fs::create_dir(&listed).unwrap();
+        fs::set_permissions(&listed, fs::Permissions::from_mode(0o644)).unwrap();
+        let grouped = odd("grouped");
+        let group = another_group(&grouped);
+        if let Some(group) = group {
+            std::os::unix::fs::chown(&grouped, None, Some(group)).unwrap();
+        }
+
+        let plain = plain_in(&source, &copy);
+        // lets TempDir remove the tree
+        set_flags(&locked_file, 0);
+        set_flags(&locked_folder, 0);
+        fs::set_permissions(&refused, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // root is refused nothing
+        // SAFETY: `geteuid` reads the process's effective user id and cannot fail.
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let mut expected = Vec::new();
+        for name in [
+            "excluded",
+            "fifo",
+            "grouped",
+            "linked",
+            "listed",
+            "locked-file",
+            "locked-folder",
+            "nothing",
+            "refused",
+            "set-id",
+        ] {
+            let is_plain = name == "nothing"
+                || name == "grouped" && group.is_none()
+                || ["refused", "listed"].contains(&name) && is_root
+                || name == "set-id" && !set_id_kept;
+            if is_plain {
+                expected.push(PathBuf::from(name));
+            }
+            expected.push(Path::new(name).join("beside"));
+            if is_plain {
+                expected.push(Path::new(name).join("deep"));
+            }
+            if ["refused", "listed"].contains(&name) && is_root {
+                expected.push(Path::new(name).join("deep/folder"));
+            }
+        }
+        assert_eq!(plain, expected);
+    }
+
+    #[test]
+    fn a_file_of_another_group_keeps_it_in_the_copy() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        let file = source.join("nested/file.txt");
+        fs::write(&file, "kept").unwrap();
+        let Some(group) = another_group(&file) else {
+            eprintln!("skipped: this account is in one group");
+            return;
+        };
+        std::os::unix::fs::chown(&file, None, Some(group)).unwrap();
+
+        ApfsStrategy
+            .copy_directory(
+                &source,
+                &destination,
+                CopyMode::Filtered,
+                &CopyFilter::default(),
+            )
+            .unwrap();
+
+        assert_eq!(facts(&destination), facts(&source));
+    }
+
+    #[test]
+    fn a_clone_of_a_folder_that_an_entry_to_leave_out_came_into_is_given_up_whole() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        let filter = CopyFilter::new(
+            &["/nested/deep/secret".to_owned()],
+            &[],
+            GitEntries::ALL,
+            false,
+        )
+        .unwrap();
+        let clone = || clone_plain_folder(&source, &destination, Path::new("nested"), &filter);
+        fs::create_dir_all(source.join("deep")).unwrap();
+        fs::write(source.join("deep/file.txt"), "kept").unwrap();
+        assert!(clone().unwrap());
+        fs::remove_dir_all(&destination).unwrap();
+
+        fs::write(source.join("deep/secret"), "left out").unwrap();
+        assert!(!clone().unwrap());
+        assert!(!destination.exists());
+        fs::remove_file(source.join("deep/secret")).unwrap();
+
+        make_fifo(&source.join("deep/pipe"));
+        assert!(!clone().unwrap());
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn a_copy_that_inherits_an_access_list_clones_no_folder_whole() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested/file.txt"), "kept").unwrap();
+        let listed = temp.path().join("listed");
+        fs::create_dir(&listed).unwrap();
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit,directory_inherit"])
+            .arg(&listed)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let destination = listed.join("destination");
+
+        ApfsStrategy
+            .copy_directory(
+                &source,
+                &destination,
+                CopyMode::Filtered,
+                &CopyFilter::default(),
+            )
+            .unwrap();
+
+        assert!(has_access_list(&destination.join("nested/file.txt")).unwrap());
+        assert!(!has_access_list(&source.join("nested/file.txt")).unwrap());
+        assert!(plain_in(&source, &destination).is_empty());
+    }
+
+    #[test]
+    fn a_locked_file_still_fails_the_copy_naming_it() {
+        let temp = TempDir::new().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        let file = source.join("nested/locked.txt");
+        fs::write(&file, "kept").unwrap();
+        set_flags(&file, libc::UF_IMMUTABLE);
+
+        let copied = ApfsStrategy.copy_directory(
+            &source,
+            &destination,
+            CopyMode::Filtered,
+            &CopyFilter::default(),
+        );
+        // lets TempDir remove both trees
+        set_flags(&file, 0);
+        let copy = destination.join("nested/locked.txt");
+        if copy.exists() {
+            set_flags(&copy, 0);
+        }
+
+        let error = copied.unwrap_err();
+        assert!(
+            matches!(&error, Error::Fs { path, .. } if *path == file),
+            "{error}"
+        );
     }
 }
