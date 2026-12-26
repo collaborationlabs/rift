@@ -1,6 +1,6 @@
 {
   "name": "@collaborationlabs/rift",
-  "version": "0.0.19",
+  "version": "0.0.20",
   "description": "Fast copy-on-write development workspaces",
   "license": "MIT",
   "repository": {
